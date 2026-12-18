@@ -3,7 +3,7 @@
 </h1>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.0.0-d51317" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/version-1.0.1-d51317" alt="Version 1.0.1" />
   <img src="https://img.shields.io/badge/Node.js-18%2B-339933" alt="Node.js 18+" />
   <img src="https://img.shields.io/badge/Antigravity-MCP%20App-2563eb" alt="Google Antigravity MCP App" />
   <img src="https://img.shields.io/badge/license-MIT-6b7280" alt="MIT License" />

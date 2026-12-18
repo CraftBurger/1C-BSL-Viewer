@@ -83,7 +83,7 @@ const el = {
   statusRight: document.getElementById('statusRight'),
 };
 
-const app = new App({ name: '1C BSL Viewer', version: '1.0.0' }, {});
+const app = new App({ name: '1C BSL Viewer', version: '1.0.1' }, {});
 
 function setStatus(msg) {
   el.statusLeft.textContent = msg;

@@ -797,7 +797,7 @@ function resolveInitialTarget(inputPath, prefs, rootDir) {
 }
 
 const server = new Server(
-  { name: 'bsl-viewer', version: '1.0.0' },
+  { name: 'bsl-viewer', version: '1.0.1' },
   { capabilities: { tools: {}, resources: {} } }
 );
 
