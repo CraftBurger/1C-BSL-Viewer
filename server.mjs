@@ -707,55 +707,56 @@ function findBslFiles(startDir, query = '', limit = 150) {
   };
 }
 
-// Находит общую папку для набора файлов из чата (или папку задачи/объекта для одного файла)
+// Находит корень папки задачи (эпика) или общую папку для набора файлов из чата
 function findCommonDirectory(filePaths, folders) {
   if (!Array.isArray(filePaths) || filePaths.length === 0) return '';
   const dirs = filePaths.map((p) => path.dirname(path.resolve(p)));
 
-  let common = '';
-  if (dirs.length === 1) {
-    common = dirs[0];
-    // Если файл лежит в папке задачи (эпика), открываем корень задачи
-    const low = common.toLowerCase();
-    let bestTask = '';
-    for (const f of folders || []) {
-      if (f.group !== 'epics') continue;
-      const fp = f.path.toLowerCase();
-      if ((low === fp || low.startsWith(fp + path.sep)) && f.path.length > bestTask.length) {
-        bestTask = f.path;
-      }
-    }
-    if (bestTask) return bestTask;
-    // Иначе поднимаемся выше служебных папок Ext / Form / Forms\<Имя> к корню объекта
-    let cur = common;
-    for (let step = 0; step < 3; step++) {
-      const base = path.basename(cur).toLowerCase();
-      if (base === 'ext' || base === 'form') {
-        const parent = path.dirname(cur);
-        if (parent !== cur) cur = parent;
+  let common = dirs[0];
+  if (dirs.length > 1) {
+    const splitParts = dirs.map((d) => d.split(path.sep));
+    const minLen = Math.min(...splitParts.map((a) => a.length));
+    const commonParts = [];
+    for (let i = 0; i < minLen; i++) {
+      const ref = splitParts[0][i];
+      const refLow = ref.toLowerCase();
+      if (splitParts.every((a) => a[i].toLowerCase() === refLow)) {
+        commonParts.push(ref);
       } else {
         break;
       }
     }
-    return cur;
+    if (commonParts.length > 0) {
+      common = commonParts.join(path.sep);
+      if (/^[a-zA-Z]:$/.test(common)) common += path.sep;
+      if (!fs.existsSync(common)) common = dirs[0];
+    }
   }
 
-  const splitParts = dirs.map((d) => d.split(path.sep));
-  const minLen = Math.min(...splitParts.map((a) => a.length));
-  const commonParts = [];
-  for (let i = 0; i < minLen; i++) {
-    const ref = splitParts[0][i];
-    const refLow = ref.toLowerCase();
-    if (splitParts.every((a) => a[i].toLowerCase() === refLow)) {
-      commonParts.push(ref);
+  // Если общая папка (для 1 или нескольких файлов) лежит внутри папки задачи/эпика, поднимаемся к корню задачи
+  const low = common.toLowerCase();
+  let bestTask = '';
+  for (const f of folders || []) {
+    if (f.group !== 'epics') continue;
+    const fp = f.path.toLowerCase();
+    if ((low === fp || low.startsWith(fp + path.sep)) && f.path.length > bestTask.length) {
+      bestTask = f.path;
+    }
+  }
+  if (bestTask) return bestTask;
+
+  // Иначе поднимаемся выше служебных подпапок Ext / Form к корню объекта/папки
+  let cur = common;
+  for (let step = 0; step < 3; step++) {
+    const base = path.basename(cur).toLowerCase();
+    if (base === 'ext' || base === 'form') {
+      const parent = path.dirname(cur);
+      if (parent !== cur) cur = parent;
     } else {
       break;
     }
   }
-  if (commonParts.length === 0) return dirs[0];
-  common = commonParts.join(path.sep);
-  if (/^[a-zA-Z]:$/.test(common)) common += path.sep;
-  return fs.existsSync(common) ? common : dirs[0];
+  return cur;
 }
 
 function resolveInitialTarget(inputPath, prefs, rootDir) {
@@ -845,11 +846,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           path: {
             type: 'string',
-            description: 'Необязательный путь к .bsl/.os файлу или папке с модулями',
+            description: 'Необязательный путь к .bsl/.os файлу (активный модуль) или папке с модулями',
+          },
+          dir: {
+            type: 'string',
+            description: 'Необязательный путь к корневой папке задачи/проекта для отображения во вкладке Модули',
           },
           files: {
             type: 'array',
-            description: 'Список путей к .bsl/.os файлам (или объектов {path, label, line}) для отображения в виде вкладок',
+            description: 'Список путей к измененным/релевантным .bsl/.os файлам (достаточно строк-путей - сервер сам определяет русские имена объектов и модулей Конфигуратора и подсвечивает их меткой изм.)',
             items: {
               anyOf: [
                 { type: 'string' },
@@ -1015,14 +1020,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         });
       }
 
-      // При открытии из чата открываем общую папку переданных модулей, а не глубокую подпапку Ext одного файла
-      const effectiveDir =
-        highlightedFiles.length > 0
-          ? findCommonDirectory(
-              highlightedFiles.map((f) => f.path),
-              folders
-            ) || target.dirPath
-          : target.dirPath;
+      // При открытии из чата открываем явно переданную dir, либо корень папки задачи / общую папку переданных модулей
+      let effectiveDir = target.dirPath;
+      if (typeof args.dir === 'string' && args.dir.trim() && fs.existsSync(args.dir.trim())) {
+        const d = path.resolve(args.dir.trim());
+        if (fs.statSync(d).isDirectory()) effectiveDir = d;
+      } else if (highlightedFiles.length > 0) {
+        effectiveDir =
+          findCommonDirectory(
+            highlightedFiles.map((f) => f.path),
+            folders
+          ) || target.dirPath;
+      }
 
       const dirListing = listDirectory(effectiveDir, prefs.bslOnly);
       const quickFiles = findBslFiles(effectiveDir, '', 120).files;

@@ -1137,50 +1137,82 @@ el.codeScroll.addEventListener('scroll', () => {
   });
 });
 
-// Убираем лишний хвостовой пробел при двойном клике по слову в коде (особенность Chromium на Windows)
-el.codeTable.addEventListener('dblclick', () => {
-  const sel = window.getSelection ? window.getSelection() : null;
-  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
-  const raw = sel.toString();
-  if (!raw || !raw.trim() || !/[ \t]$/.test(raw)) return;
+// Выделение идентификатора 1С по двойному клику (как в Конфигураторе 1С / VS Code, без захвата пробелов)
+const BSL_WORD_CHAR_RE = /[А-Яа-яЁёA-Za-z0-9_]/;
 
-  const range = sel.getRangeAt(0).cloneRange();
-  const anchorEl =
-    range.startContainer.nodeType === 1
-      ? range.startContainer
-      : range.startContainer.parentElement;
-  const tdCode = anchorEl ? anchorEl.closest('.line-code') : null;
+function getCaretPoint(x, y) {
+  if (typeof document.caretRangeFromPoint === 'function') {
+    const r = document.caretRangeFromPoint(x, y);
+    if (r) return { node: r.startContainer, offset: r.startOffset };
+  }
+  if (typeof document.caretPositionFromPoint === 'function') {
+    const pos = document.caretPositionFromPoint(x, y);
+    if (pos) return { node: pos.offsetNode, offset: pos.offset };
+  }
+  return null;
+}
+
+function locateOffsetInSegments(segments, flatOffset, isEnd = false) {
+  for (const seg of segments) {
+    if (isEnd ? flatOffset <= seg.end : flatOffset < seg.end) {
+      return { node: seg.node, offset: Math.max(0, flatOffset - seg.start) };
+    }
+  }
+  const last = segments[segments.length - 1];
+  return last ? { node: last.node, offset: last.end - last.start } : null;
+}
+
+el.codeTable.addEventListener('dblclick', (e) => {
+  if (e.detail !== 2) return;
+  const targetEl = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+  if (!targetEl || targetEl.closest('.fold-ellipsis')) return;
+  const tdCode = targetEl.closest('.line-code');
   if (!tdCode) return;
 
+  const caret = getCaretPoint(e.clientX, e.clientY);
+  if (!caret || !tdCode.contains(caret.node)) return;
+
   const textNodes = collectCodeTextNodes(tdCode);
-  let endNode = range.endContainer;
-  let endOffset = range.endOffset;
+  if (textNodes.length === 0) return;
 
-  // Если конечная граница попала на элемент, переводим ее в последний текстовый узел внутри
-  if (endNode.nodeType !== Node.TEXT_NODE) {
-    const idx = textNodes.length - 1;
-    if (idx < 0) return;
-    endNode = textNodes[idx];
-    endOffset = endNode.nodeValue.length;
-  }
-
-  let nodeIdx = textNodes.indexOf(endNode);
-  while (nodeIdx >= 0) {
-    const val = endNode.nodeValue || '';
-    const minOff = endNode === range.startContainer ? range.startOffset : 0;
-    while (endOffset > minOff && /[ \t]/.test(val[endOffset - 1])) {
-      endOffset--;
+  const segments = [];
+  let fullText = '';
+  let clickIdx = -1;
+  for (const node of textNodes) {
+    const start = fullText.length;
+    fullText += node.nodeValue || '';
+    const end = fullText.length;
+    segments.push({ node, start, end });
+    if (node === caret.node) {
+      clickIdx = start + Math.min(caret.offset, end - start);
     }
-    if (endOffset > minOff || endNode === range.startContainer) {
-      break;
-    }
-    nodeIdx--;
-    if (nodeIdx < 0) break;
-    endNode = textNodes[nodeIdx];
-    endOffset = (endNode.nodeValue || '').length;
   }
+  if (clickIdx < 0 || fullText.length === 0) return;
 
-  range.setEnd(endNode, endOffset);
+  // Если клик пришелся ровно на правую границу слова, сдвигаемся на последний символ слова
+  if (
+    (clickIdx >= fullText.length || !BSL_WORD_CHAR_RE.test(fullText[clickIdx])) &&
+    clickIdx > 0 &&
+    BSL_WORD_CHAR_RE.test(fullText[clickIdx - 1])
+  ) {
+    clickIdx--;
+  }
+  if (clickIdx >= fullText.length || !BSL_WORD_CHAR_RE.test(fullText[clickIdx])) return;
+
+  let wordStart = clickIdx;
+  let wordEnd = clickIdx + 1;
+  while (wordStart > 0 && BSL_WORD_CHAR_RE.test(fullText[wordStart - 1])) wordStart--;
+  while (wordEnd < fullText.length && BSL_WORD_CHAR_RE.test(fullText[wordEnd])) wordEnd++;
+
+  const startPos = locateOffsetInSegments(segments, wordStart, false);
+  const endPos = locateOffsetInSegments(segments, wordEnd, true);
+  if (!startPos || !endPos) return;
+
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel) return;
+  const range = document.createRange();
+  range.setStart(startPos.node, startPos.offset);
+  range.setEnd(endPos.node, endPos.offset);
   sel.removeAllRanges();
   sel.addRange(range);
 });
