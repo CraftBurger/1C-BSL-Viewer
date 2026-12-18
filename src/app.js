@@ -677,15 +677,31 @@ function scrollToLine(lineNum, options = {}) {
   }
 }
 
-function runSearch(query, jumpFirst = true) {
+function getSelectedCodeInfo() {
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel || sel.isCollapsed || !el.codeTable) return null;
+  const anchorNode = sel.anchorNode;
+  if (!anchorNode || !el.codeTable.contains(anchorNode)) return null;
+  const raw = sel.toString();
+  if (!raw) return null;
+  // Берем первую непустую строку выделения (поиск идет построчно)
+  const firstLine = raw.split(/\r?\n/).find((s) => s.trim().length > 0) || '';
+  const text = firstLine.trim();
+  if (!text || text.length > 200) return null;
+  const anchorEl = anchorNode.nodeType === 1 ? anchorNode : anchorNode.parentElement;
+  const rowEl = anchorEl ? anchorEl.closest('.code-row') : null;
+  const line = rowEl ? Number(rowEl.dataset.line) : null;
+  return { text, line };
+}
+
+function runSearch(query, jumpFirst = true, preferLine = null) {
   state.searchQuery = query;
   state.searchMatches = [];
   state.searchIndex = -1;
 
-  // Сбрасываем старые подсветки поиска через перерисовку только если нужно
-  const rows = el.codeBody.querySelectorAll('.code-row');
+  const rows = el.codeBody.querySelectorAll('.code-row.search-match');
   for (const r of rows) {
-    r.classList.remove('active-line');
+    r.classList.remove('search-match');
   }
 
   const q = (query || '').trim().toLowerCase();
@@ -697,7 +713,10 @@ function runSearch(query, jumpFirst = true) {
   const rawLines = state.file.content.replace(/\r\n/g, '\n').split('\n');
   for (let i = 0; i < rawLines.length; i++) {
     if (rawLines[i].toLowerCase().includes(q)) {
-      state.searchMatches.push(i + 1);
+      const ln = i + 1;
+      state.searchMatches.push(ln);
+      const row = el.codeBody.rows[i];
+      if (row) row.classList.add('search-match');
     }
   }
 
@@ -706,10 +725,26 @@ function runSearch(query, jumpFirst = true) {
     return;
   }
 
-  state.searchIndex = 0;
-  el.searchCount.textContent = `1 / ${state.searchMatches.length}`;
+  let idx = 0;
+  if (preferLine) {
+    const exact = state.searchMatches.indexOf(preferLine);
+    if (exact >= 0) {
+      idx = exact;
+    } else {
+      const after = state.searchMatches.findIndex((ln) => ln >= preferLine);
+      idx = after >= 0 ? after : 0;
+    }
+  }
+
+  state.searchIndex = idx;
+  el.searchCount.textContent = `${idx + 1} / ${state.searchMatches.length}`;
   if (jumpFirst) {
-    scrollToLine(state.searchMatches[0]);
+    const targetLn = state.searchMatches[idx];
+    if (preferLine && targetLn === preferLine) {
+      setActiveLine(targetLn, true);
+    } else {
+      scrollToLine(targetLn);
+    }
   }
 }
 
@@ -1007,14 +1042,26 @@ function submitGotoLine() {
   closeGotoBar();
 }
 
-el.btnSearch.addEventListener('click', () => {
+function openSearchBar(allowToggle = false) {
+  const sel = getSelectedCodeInfo();
   closeGotoBar();
-  el.searchBar.classList.toggle('hidden');
-  if (!el.searchBar.classList.contains('hidden')) {
-    el.searchInput.focus();
-    el.searchInput.select();
+  if (allowToggle && !sel && !el.searchBar.classList.contains('hidden')) {
+    el.searchBar.classList.add('hidden');
+    runSearch('', false);
+    return;
   }
-});
+  el.searchBar.classList.remove('hidden');
+  if (sel) {
+    el.searchInput.value = sel.text;
+    runSearch(sel.text, true, sel.line);
+  } else if (el.searchInput.value) {
+    runSearch(el.searchInput.value, false);
+  }
+  el.searchInput.focus();
+  el.searchInput.select();
+}
+
+el.btnSearch.addEventListener('click', () => openSearchBar(true));
 
 el.btnGotoGo.addEventListener('click', submitGotoLine);
 el.btnGotoClose.addEventListener('click', closeGotoBar);
@@ -1045,6 +1092,7 @@ el.searchInput.addEventListener('keydown', (e) => {
     jumpSearch(e.shiftKey ? -1 : 1);
   } else if (e.key === 'Escape') {
     el.searchBar.classList.add('hidden');
+    runSearch('', false);
   }
 });
 el.btnSearchNext.addEventListener('click', () => jumpSearch(1));
@@ -1056,10 +1104,7 @@ el.btnUnfoldAll.addEventListener('click', expandAll);
 window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyF') {
     e.preventDefault();
-    closeGotoBar();
-    el.searchBar.classList.remove('hidden');
-    el.searchInput.focus();
-    el.searchInput.select();
+    openSearchBar(false);
     return;
   }
 

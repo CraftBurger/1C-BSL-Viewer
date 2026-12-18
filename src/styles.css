@@ -516,6 +516,14 @@ body.resizing {
   background: var(--ed-line-hover);
 }
 
+.code-row.search-match {
+  background: rgba(255, 224, 102, 0.28);
+}
+
+.theme-dark .code-row.search-match {
+  background: rgba(255, 210, 0, 0.12);
+}
+
 .code-row.active-line {
   background: var(--ed-line-active);
 }
@@ -560,6 +568,14 @@ body.resizing {
 .code-table:not(.diff-hidden) .code-row.diff-del .line-num,
 .code-table:not(.diff-hidden) .code-row.diff-del .line-fold {
   border-bottom: 2px solid #ef4444;
+}
+
+.code-table:not(.diff-hidden) .code-row.search-match {
+  background: rgba(255, 224, 102, 0.28);
+}
+
+.theme-dark .code-table:not(.diff-hidden) .code-row.search-match {
+  background: rgba(255, 210, 0, 0.14);
 }
 
 .code-table:not(.diff-hidden) .code-row.active-line {
