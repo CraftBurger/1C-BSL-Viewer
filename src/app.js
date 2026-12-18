@@ -1,0 +1,1140 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import { extractCommentFolds, extractOutline, highlightBslLines } from './bsl-highlighter.js';
+
+const state = {
+  prefs: {
+    theme: 'configurator',
+    highlightQueries: true,
+    fontSize: 13,
+    wordWrap: false,
+    bslOnly: true,
+    sidebarWidth: 260,
+    showDiff: true,
+  },
+  folders: [],
+  selectedFolder: '',
+  dirListing: null,
+  quickFiles: [],
+  fromChat: false,
+  surfaceMode: 'panel',
+  highlightedFiles: new Map(),
+  batchTitle: '',
+  file: null,
+  outline: [],
+  foldMap: new Map(),
+  foldedLines: new Set(),
+  visibleRows: [],
+  activeOutlineLine: null,
+  activeRegionLine: null,
+  activeTab: 'quick',
+  activeLine: null,
+  searchQuery: '',
+  searchMatches: [],
+  searchIndex: -1,
+  canUpdateContext: false,
+};
+
+const el = {
+  modeBadge: document.getElementById('modeBadge'),
+  btnSidebar: document.getElementById('btnSidebar'),
+  themeSelect: document.getElementById('themeSelect'),
+  btnQueries: document.getElementById('btnQueries'),
+  btnWrap: document.getElementById('btnWrap'),
+  btnFontMinus: document.getElementById('btnFontMinus'),
+  btnFontPlus: document.getElementById('btnFontPlus'),
+  btnSearch: document.getElementById('btnSearch'),
+  btnDiff: document.getElementById('btnDiff'),
+  btnFoldAll: document.getElementById('btnFoldAll'),
+  btnUnfoldAll: document.getElementById('btnUnfoldAll'),
+  btnReload: document.getElementById('btnReload'),
+  btnCopy: document.getElementById('btnCopy'),
+  btnSendCtx: document.getElementById('btnSendCtx'),
+  btnUpDir: document.getElementById('btnUpDir'),
+  pathInput: document.getElementById('pathInput'),
+  btnOpenPath: document.getElementById('btnOpenPath'),
+  folderSelect: document.getElementById('folderSelect'),
+  sidebar: document.getElementById('sidebar'),
+  sidebarResizer: document.getElementById('sidebarResizer'),
+  sideTabs: Array.from(document.querySelectorAll('.side-tab')),
+  sideFilter: document.getElementById('sideFilter'),
+  sideList: document.getElementById('sideList'),
+  fileTitle: document.getElementById('fileTitle'),
+  fileMeta: document.getElementById('fileMeta'),
+  searchBar: document.getElementById('searchBar'),
+  searchInput: document.getElementById('searchInput'),
+  btnSearchPrev: document.getElementById('btnSearchPrev'),
+  btnSearchNext: document.getElementById('btnSearchNext'),
+  btnSearchClose: document.getElementById('btnSearchClose'),
+  searchCount: document.getElementById('searchCount'),
+  gotoBar: document.getElementById('gotoBar'),
+  gotoInput: document.getElementById('gotoInput'),
+  btnGotoGo: document.getElementById('btnGotoGo'),
+  gotoHint: document.getElementById('gotoHint'),
+  btnGotoClose: document.getElementById('btnGotoClose'),
+  codeScroll: document.getElementById('codeScroll'),
+  emptyState: document.getElementById('emptyState'),
+  codeTable: document.getElementById('codeTable'),
+  codeBody: document.getElementById('codeBody'),
+  statusLeft: document.getElementById('statusLeft'),
+  statusRight: document.getElementById('statusRight'),
+};
+
+const app = new App({ name: '1C BSL Viewer', version: '1.0.0' }, {});
+
+function setStatus(msg) {
+  el.statusLeft.textContent = msg;
+}
+
+function applyPrefsToDom() {
+  document.body.classList.remove('theme-configurator', 'theme-dark');
+  document.body.classList.add(state.prefs.theme === 'dark' ? 'theme-dark' : 'theme-configurator');
+  el.themeSelect.value = state.prefs.theme === 'dark' ? 'dark' : 'configurator';
+  el.btnQueries.classList.toggle('active', Boolean(state.prefs.highlightQueries));
+  el.btnWrap.classList.toggle('active', Boolean(state.prefs.wordWrap));
+  el.codeScroll.classList.toggle('word-wrap', Boolean(state.prefs.wordWrap));
+  const showDiff = state.prefs.showDiff !== false;
+  if (el.btnDiff) el.btnDiff.classList.toggle('active', showDiff);
+  if (el.codeTable) el.codeTable.classList.toggle('diff-hidden', !showDiff);
+  document.documentElement.style.setProperty('--code-size', `${state.prefs.fontSize || 13}px`);
+  if (typeof state.prefs.sidebarWidth === 'number' && state.prefs.sidebarWidth >= 160) {
+    el.sidebar.style.width = `${state.prefs.sidebarWidth}px`;
+  }
+}
+
+async function persistPrefs(patch) {
+  state.prefs = { ...state.prefs, ...patch };
+  applyPrefsToDom();
+  try {
+    await app.callServerTool({ name: 'save_preferences', arguments: patch });
+  } catch {
+    // Игнорируем ошибку сохранения при закрытии вкладки
+  }
+}
+
+function renderFolderSelect() {
+  const folders = state.folders || [];
+  const selected = (state.selectedFolder || '').toLowerCase();
+  el.folderSelect.innerHTML = '';
+
+  const groupDefs = [
+    { key: 'epics', label: 'Эпики и задачи' },
+    { key: 'config', label: 'Конфигурация' },
+    { key: 'other', label: 'Обработки и папки' },
+    { key: 'root', label: 'Рабочий корень' },
+  ];
+
+  for (const gd of groupDefs) {
+    const items = folders.filter((f) => f.group === gd.key);
+    if (items.length === 0) continue;
+    const og = document.createElement('optgroup');
+    og.label = gd.label;
+    for (const item of items) {
+      const opt = document.createElement('option');
+      opt.value = item.path;
+      opt.textContent = item.level > 0 ? `\u00A0\u00A0|- ${item.label}` : item.label;
+      opt.title = item.path;
+      if (selected && item.path.toLowerCase() === selected) {
+        opt.selected = true;
+      }
+      og.appendChild(opt);
+    }
+    el.folderSelect.appendChild(og);
+  }
+}
+
+function renderModeBadge() {
+  if (!el.modeBadge) return;
+  el.modeBadge.classList.remove('mode-chat', 'mode-panel', 'mode-global');
+  if (state.fromChat) {
+    el.modeBadge.classList.add('mode-chat');
+    el.modeBadge.textContent = state.batchTitle ? `Чат: ${state.batchTitle}` : 'Из чата';
+    const cnt = state.highlightedFiles.size;
+    el.modeBadge.title =
+      'Открыт из чата' + (cnt > 0 ? ` (подсвечено измененных модулей: ${cnt})` : '');
+  } else if (state.surfaceMode === 'global') {
+    el.modeBadge.classList.add('mode-global');
+    el.modeBadge.textContent = 'Полный экран';
+    el.modeBadge.title = 'Открыт из левого меню Antigravity без привязки к чату';
+  } else {
+    el.modeBadge.classList.add('mode-panel');
+    el.modeBadge.textContent = 'Панель чата';
+    el.modeBadge.title = 'Открыт в боковой панели рядом с чатом';
+  }
+}
+
+function renderSideList() {
+  const filter = (el.sideFilter.value || '').trim().toLowerCase();
+  el.sideList.innerHTML = '';
+
+  if (state.activeTab === 'quick') {
+    const items = (state.quickFiles || []).filter(
+      (f) =>
+        !filter ||
+        f.relPath.toLowerCase().includes(filter) ||
+        (f.displayTitle || '').toLowerCase().includes(filter)
+    );
+    if (items.length === 0) {
+      el.sideList.innerHTML = '<div class="empty-state">Нет .bsl файлов в текущей папке</div>';
+      return;
+    }
+    // Подсвеченные (измененные из чата) модули поднимаем в начало списка, сохраняя порядок внутри групп
+    const sorted = [...items].sort((a, b) => {
+      const ha = state.highlightedFiles.has(a.path.toLowerCase()) ? 0 : 1;
+      const hb = state.highlightedFiles.has(b.path.toLowerCase()) ? 0 : 1;
+      return ha - hb;
+    });
+    for (const f of sorted) {
+      const hl = state.highlightedFiles.get(f.path.toLowerCase()) || null;
+      const isActive = Boolean(state.file && state.file.filePath.toLowerCase() === f.path.toLowerCase());
+      const div = document.createElement('div');
+      div.className = 'list-item' + (hl ? ' is-changed' : '') + (isActive ? ' active' : '');
+      div.title = f.path;
+      const titleText = f.moduleTitle || f.name;
+      const subText = f.objectTitle || f.relPath;
+      div.innerHTML =
+        `<span class="item-icon icon-bsl">1С</span><span>${escapeText(titleText)}${
+          subText && subText !== titleText ? `<span class="item-sub">${escapeText(subText)}</span>` : ''
+        }</span>` + (hl ? '<span class="changed-badge" title="Передан из чата">изм.</span>' : '');
+      div.addEventListener('click', () => openFile(f.path, hl?.line || null));
+      el.sideList.appendChild(div);
+    }
+    return;
+  }
+
+  if (state.activeTab === 'outline') {
+    const items = (state.outline || []).filter(
+      (it) => !filter || it.name.toLowerCase().includes(filter)
+    );
+    if (items.length === 0) {
+      el.sideList.innerHTML = '<div class="empty-state">Нет областей и методов</div>';
+      return;
+    }
+    for (const it of items) {
+      const div = document.createElement('div');
+      const isCurrentMethod = state.activeOutlineLine === it.line;
+      const isCurrentRegion = it.kind === 'region' && state.activeRegionLine === it.line && !isCurrentMethod;
+      div.className =
+        'list-item' +
+        (isCurrentMethod ? ' active' : '') +
+        (isCurrentRegion ? ' active-region' : '');
+      div.dataset.outlineLine = String(it.line);
+      div.style.paddingLeft = `${10 + Math.min(it.depth, 4) * 12}px`;
+      let icon = '#';
+      let iconCls = 'icon-region';
+      if (it.kind === 'proc') {
+        icon = 'П';
+        iconCls = 'icon-proc';
+      } else if (it.kind === 'func') {
+        icon = 'Ф';
+        iconCls = 'icon-func';
+      }
+      const badges = [];
+      if (it.isExport) badges.push('Экспорт');
+      if (it.directive) badges.push(it.directive);
+      div.innerHTML = `<span class="item-icon ${iconCls}">${icon}</span><span>${escapeText(it.name)}</span>` +
+        `<span class="item-badge">${it.line}</span>`;
+      div.title = `${it.name} (стр. ${it.line})${badges.length ? ' - ' + badges.join(', ') : ''}`;
+      div.addEventListener('click', () => scrollToLine(it.line, { align: 'top', fromOutline: true }));
+      el.sideList.appendChild(div);
+    }
+    return;
+  }
+
+  if (state.activeTab === 'dir') {
+    if (!state.dirListing) {
+      el.sideList.innerHTML = '<div class="empty-state">Каталог не загружен</div>';
+      return;
+    }
+    const entries = (state.dirListing.entries || []).filter(
+      (e) => !filter || e.name.toLowerCase().includes(filter)
+    );
+    if (entries.length === 0) {
+      el.sideList.innerHTML = '<div class="empty-state">Пусто</div>';
+      return;
+    }
+    for (const ent of entries) {
+      const hl = ent.type === 'file' ? state.highlightedFiles.get(ent.path.toLowerCase()) || null : null;
+      const isActive = Boolean(state.file && state.file.filePath.toLowerCase() === ent.path.toLowerCase());
+      const div = document.createElement('div');
+      div.className = 'list-item' + (hl ? ' is-changed' : '') + (isActive ? ' active' : '');
+      div.title = ent.path;
+      const iconCls = ent.type === 'dir' ? 'icon-dir' : 'icon-bsl';
+      const iconTxt = ent.type === 'dir' ? '[]' : '1С';
+      div.innerHTML =
+        `<span class="item-icon ${iconCls}">${iconTxt}</span><span>${escapeText(ent.name)}</span>` +
+        (hl ? '<span class="changed-badge" title="Передан из чата">изм.</span>' : '');
+      div.addEventListener('click', () => {
+        if (ent.type === 'dir') openDirectory(ent.path);
+        else openFile(ent.path, hl?.line || null);
+      });
+      el.sideList.appendChild(div);
+    }
+  }
+}
+
+function escapeText(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function renderCode() {
+  if (!state.file || typeof state.file.content !== 'string') {
+    el.codeTable.style.display = 'none';
+    el.emptyState.style.display = 'block';
+    el.fileTitle.textContent = 'Файл не выбран';
+    el.fileMeta.textContent = '';
+    return;
+  }
+
+  const f = state.file;
+  const matchedHighlighted = state.highlightedFiles.get(f.filePath.toLowerCase()) || null;
+  el.fileTitle.textContent = (matchedHighlighted && matchedHighlighted.label) || f.displayTitle || f.filePath;
+  el.fileTitle.title = f.filePath;
+  el.fileMeta.textContent = `${f.lineCount} стр. | ${(f.sizeBytes / 1024).toFixed(1)} КБ`;
+  el.pathInput.value = f.filePath;
+
+  const { htmlLines } = highlightBslLines(f.content, {
+    highlightQueries: state.prefs.highlightQueries,
+  });
+  state.outline = extractOutline(f.content);
+  const commentFolds = extractCommentFolds(f.content);
+  state.foldedLines = new Set();
+  state.foldMap = new Map();
+  for (const it of state.outline) {
+    if (it.endLine > it.line && !state.foldMap.has(it.line)) {
+      state.foldMap.set(it.line, it);
+    }
+  }
+  for (const cf of commentFolds) {
+    if (cf.endLine > cf.line && !state.foldMap.has(cf.line)) {
+      state.foldMap.set(cf.line, cf);
+      // При открытии модуля многострочные комментарии сразу свернуты
+      state.foldedLines.add(cf.line);
+    }
+  }
+
+  const diff = f.diff || { source: 'none', added: [], modified: [], deletedAfter: [] };
+  const diffAddSet = new Set(diff.added || []);
+  const diffModSet = new Set(diff.modified || []);
+  const diffDelSet = new Set(diff.deletedAfter || []);
+  const diffTotal = diffAddSet.size + diffModSet.size + diffDelSet.size;
+  if (el.btnDiff) {
+    el.btnDiff.textContent = diffTotal > 0 ? `Подсветка изменений (${diffTotal})` : 'Подсветка изменений';
+    const srcLabel =
+      diff.source === 'git'
+        ? 'Git diff относительно HEAD'
+        : diff.source === 'session'
+          ? 'Изменения за текущую сессию'
+          : 'Изменений не обнаружено';
+    el.btnDiff.title = `Подсветка измененных строк: ${srcLabel}`;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < htmlLines.length; i++) {
+    const lineNum = i + 1;
+    const foldItem = state.foldMap.get(lineNum) || null;
+    const tr = document.createElement('tr');
+    const diffCls =
+      (diffAddSet.has(lineNum) ? ' diff-add' : diffModSet.has(lineNum) ? ' diff-mod' : '') +
+      (diffDelSet.has(lineNum) ? ' diff-del' : '');
+    tr.className = 'code-row' + (state.activeLine === lineNum ? ' active-line' : '') + diffCls;
+    tr.dataset.line = String(lineNum);
+
+    const tdNum = document.createElement('td');
+    tdNum.className = 'line-num';
+    tdNum.textContent = String(lineNum);
+    tdNum.addEventListener('click', () => setActiveLine(lineNum));
+
+    const tdFold = document.createElement('td');
+    tdFold.className = 'line-fold';
+    if (foldItem) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'fold-btn';
+      btn.dataset.foldLine = String(lineNum);
+      btn.textContent = '-';
+      btn.title = 'Свернуть (Ctrl+Num-)';
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleFold(lineNum);
+      });
+      tdFold.appendChild(btn);
+    }
+
+    const tdCode = document.createElement('td');
+    tdCode.className = 'line-code';
+    tdCode.innerHTML = htmlLines[i] || ' ';
+    if (foldItem) {
+      const hiddenCount = foldItem.endLine - foldItem.line;
+      const badge = document.createElement('span');
+      badge.className = 'fold-ellipsis';
+      badge.textContent = `... (${hiddenCount} стр.)`;
+      badge.title = 'Развернуть (Ctrl+Num+)';
+      badge.addEventListener('click', (e) => {
+        e.stopPropagation();
+        expandBlock(lineNum);
+      });
+      tdCode.appendChild(badge);
+    }
+    tdCode.addEventListener('click', () => setActiveLine(lineNum));
+
+    tr.appendChild(tdNum);
+    tr.appendChild(tdFold);
+    tr.appendChild(tdCode);
+    frag.appendChild(tr);
+  }
+
+  el.codeBody.innerHTML = '';
+  el.codeBody.appendChild(frag);
+  applyFolds();
+  el.emptyState.style.display = 'none';
+  el.codeTable.style.display = 'table';
+  el.codeScroll.scrollTop = 0;
+  outlineLockedByClick = false;
+
+  updateActiveOutlineForLine(state.activeLine || 1, false);
+
+  el.statusRight.textContent = `${state.prefs.theme === 'dark' ? 'Темная 1С' : 'Конфигуратор 1С'} | ${
+    state.prefs.highlightQueries ? 'BSL + Запросы' : 'Только BSL'
+  }`;
+
+  if (state.activeTab === 'outline' || state.activeTab === 'quick' || state.activeTab === 'dir') {
+    renderSideList();
+  }
+
+  if (state.searchQuery) {
+    runSearch(state.searchQuery, false);
+  }
+}
+
+function findOutlineAtLine(lineNum) {
+  let method = null;
+  let region = null;
+  for (const it of state.outline || []) {
+    if (it.kind === 'region') {
+      if (it.line <= lineNum && lineNum <= (it.endLine || Infinity)) {
+        region = it;
+      }
+    } else if (it.line <= lineNum && lineNum <= (it.endLine || Infinity)) {
+      method = it;
+    }
+  }
+  return { method, region };
+}
+
+function updateActiveOutlineForLine(lineNum, scrollOutlineIntoView = true) {
+  const { method, region } = findOutlineAtLine(lineNum);
+  const nextOutlineLine = method ? method.line : region ? region.line : null;
+  const nextRegionLine = region ? region.line : null;
+
+  if (method) {
+    const prefix = method.kind === 'func' ? 'Функция' : 'Процедура';
+    setStatus(`${prefix} ${method.name}() (стр. ${lineNum})`);
+  } else if (region) {
+    setStatus(`#Область ${region.name} (стр. ${lineNum})`);
+  }
+
+  if (nextOutlineLine === state.activeOutlineLine && nextRegionLine === state.activeRegionLine) {
+    return;
+  }
+
+  state.activeOutlineLine = nextOutlineLine;
+  state.activeRegionLine = nextRegionLine;
+
+  if (state.activeTab !== 'outline') return;
+
+  const nodes = el.sideList.querySelectorAll('.list-item[data-outline-line]');
+  let activeNode = null;
+  for (const node of nodes) {
+    const ln = Number(node.dataset.outlineLine);
+    const isAct = ln === nextOutlineLine;
+    const isReg = ln === nextRegionLine && !isAct;
+    node.classList.toggle('active', isAct);
+    node.classList.toggle('active-region', isReg);
+    if (isAct) activeNode = node;
+  }
+
+  if (scrollOutlineIntoView && activeNode) {
+    activeNode.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+  }
+}
+
+function getTopVisibleLine() {
+  const rows = state.visibleRows;
+  const count = rows.length;
+  if (count === 0) return 1;
+  // Точка определения метода (32px от верхнего края) совпадает с позицией, куда scrollToLine ставит заголовок метода (24px + половина строки)
+  const probeY = el.codeScroll.getBoundingClientRect().top + 32;
+  let lo = 0;
+  let hi = count - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (rows[mid].getBoundingClientRect().top <= probeY) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return Number(rows[lo].dataset.line) || 1;
+}
+
+function applyFolds() {
+  const rows = el.codeBody.rows;
+  const total = rows.length;
+  if (total === 0) {
+    state.visibleRows = [];
+    return;
+  }
+
+  const hiddenMask = new Uint8Array(total + 1);
+  for (const startLine of state.foldedLines) {
+    const item = state.foldMap.get(startLine);
+    if (!item) continue;
+    const end = Math.min(item.endLine, total);
+    for (let ln = item.line + 1; ln <= end; ln++) {
+      hiddenMask[ln] = 1;
+    }
+  }
+
+  const visibleRows = [];
+  for (let i = 0; i < total; i++) {
+    const row = rows[i];
+    const ln = i + 1;
+    const isHidden = hiddenMask[ln] === 1;
+    row.classList.toggle('folded-hidden', isHidden);
+    if (!isHidden) {
+      visibleRows.push(row);
+    }
+    if (state.foldMap.has(ln)) {
+      const isFolded = state.foldedLines.has(ln);
+      row.classList.toggle('is-folded', isFolded);
+      const btn = row.querySelector('.fold-btn');
+      if (btn) {
+        btn.textContent = isFolded ? '+' : '-';
+        btn.classList.toggle('collapsed', isFolded);
+        btn.title = isFolded ? 'Развернуть (Ctrl+Num+)' : 'Свернуть (Ctrl+Num-)';
+      }
+    }
+  }
+  state.visibleRows = visibleRows;
+}
+
+function unfoldAncestorsOfLine(lineNum) {
+  let changed = false;
+  for (const it of state.foldMap.values()) {
+    if (it.line < lineNum && lineNum <= it.endLine && state.foldedLines.has(it.line)) {
+      state.foldedLines.delete(it.line);
+      changed = true;
+    }
+  }
+  if (changed) {
+    applyFolds();
+  }
+}
+
+function getEnclosingFoldables(lineNum) {
+  const res = [];
+  for (const it of state.foldMap.values()) {
+    if (it.endLine > it.line && it.line <= lineNum && lineNum <= it.endLine) {
+      res.push(it);
+    }
+  }
+  // Внутренние блоки первыми (комментарий -> метод -> вложенная область -> внешняя область)
+  res.sort((a, b) => {
+    const spanDiff = (a.endLine - a.line) - (b.endLine - b.line);
+    if (spanDiff !== 0) return spanDiff;
+    const rank = (k) => (k === 'comment' ? 0 : k === 'region' ? 2 : 1);
+    const rankDiff = rank(a.kind) - rank(b.kind);
+    if (rankDiff !== 0) return rankDiff;
+    return b.line - a.line;
+  });
+  return res;
+}
+
+function getCurrentAnchorLine() {
+  if (state.activeLine) {
+    const row = el.codeBody.querySelector(`.code-row[data-line="${state.activeLine}"]`);
+    if (row && !row.classList.contains('folded-hidden')) {
+      if (outlineLockedByClick) return state.activeLine;
+      const rr = row.getBoundingClientRect();
+      const sr = el.codeScroll.getBoundingClientRect();
+      if (rr.bottom >= sr.top && rr.top <= sr.bottom) {
+        return state.activeLine;
+      }
+    }
+  }
+  return getTopVisibleLine();
+}
+
+function scrollRowIntoViewIfNeeded(lineNum) {
+  const row = el.codeBody.querySelector(`.code-row[data-line="${lineNum}"]`);
+  if (!row || row.classList.contains('folded-hidden')) return;
+  const rr = row.getBoundingClientRect();
+  const sr = el.codeScroll.getBoundingClientRect();
+  if (rr.top < sr.top || rr.bottom > sr.bottom) {
+    const rowTop = rr.top - sr.top + el.codeScroll.scrollTop;
+    el.codeScroll.scrollTo({ top: Math.max(0, rowTop - 24), behavior: 'auto' });
+  }
+}
+
+function collapseBlock(startLine) {
+  const item = state.foldMap.get(startLine);
+  if (!item) return false;
+  state.foldedLines.add(startLine);
+  applyFolds();
+  setActiveLine(item.line, true);
+  scrollRowIntoViewIfNeeded(item.line);
+  return true;
+}
+
+function expandBlock(startLine) {
+  if (!state.foldedLines.has(startLine)) return false;
+  state.foldedLines.delete(startLine);
+  applyFolds();
+  setActiveLine(startLine, true);
+  return true;
+}
+
+function toggleFold(startLine) {
+  if (state.foldedLines.has(startLine)) {
+    expandBlock(startLine);
+  } else {
+    collapseBlock(startLine);
+  }
+}
+
+function collapseCurrent() {
+  if (!state.file || state.foldMap.size === 0) return;
+  const anchor = getCurrentAnchorLine();
+  const stack = getEnclosingFoldables(anchor);
+  const target = stack.find((it) => !state.foldedLines.has(it.line));
+  if (target) {
+    collapseBlock(target.line);
+  }
+}
+
+function expandCurrent() {
+  if (!state.file || state.foldMap.size === 0) return;
+  const anchor = getCurrentAnchorLine();
+  const stack = getEnclosingFoldables(anchor);
+  const target = stack.find((it) => state.foldedLines.has(it.line));
+  if (target) {
+    expandBlock(target.line);
+  }
+}
+
+function collapseAll() {
+  if (!state.file || state.foldMap.size === 0) return;
+  for (const startLine of state.foldMap.keys()) {
+    state.foldedLines.add(startLine);
+  }
+  applyFolds();
+  if (state.activeLine) {
+    const row = el.codeBody.querySelector(`.code-row[data-line="${state.activeLine}"]`);
+    if (row && row.classList.contains('folded-hidden')) {
+      const stack = getEnclosingFoldables(state.activeLine);
+      const outermost = stack[stack.length - 1];
+      if (outermost) setActiveLine(outermost.line, true);
+    }
+  }
+  setStatus('Свернуты все области, методы и комментарии');
+}
+
+function expandAll() {
+  if (!state.file) return;
+  state.foldedLines.clear();
+  applyFolds();
+  setStatus('Развернуты все области, методы и комментарии');
+}
+
+function setActiveLine(lineNum, scrollOutlineIntoView = true) {
+  outlineLockedByClick = true;
+  const prev = el.codeBody.querySelector('.code-row.active-line');
+  if (prev) prev.classList.remove('active-line');
+  state.activeLine = lineNum;
+  const row = el.codeBody.querySelector(`.code-row[data-line="${lineNum}"]`);
+  if (row) row.classList.add('active-line');
+  updateActiveOutlineForLine(lineNum, scrollOutlineIntoView);
+}
+
+function scrollToLine(lineNum, options = {}) {
+  const { align = 'center', fromOutline = false } = options;
+  unfoldAncestorsOfLine(lineNum);
+  setActiveLine(lineNum, !fromOutline);
+  const row = el.codeBody.querySelector(`.code-row[data-line="${lineNum}"]`);
+  if (!row) return;
+  if (align === 'top') {
+    const rowTop = row.getBoundingClientRect().top - el.codeScroll.getBoundingClientRect().top + el.codeScroll.scrollTop;
+    el.codeScroll.scrollTo({ top: Math.max(0, rowTop - 24), behavior: 'smooth' });
+  } else {
+    row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+}
+
+function runSearch(query, jumpFirst = true) {
+  state.searchQuery = query;
+  state.searchMatches = [];
+  state.searchIndex = -1;
+
+  // Сбрасываем старые подсветки поиска через перерисовку только если нужно
+  const rows = el.codeBody.querySelectorAll('.code-row');
+  for (const r of rows) {
+    r.classList.remove('active-line');
+  }
+
+  const q = (query || '').trim().toLowerCase();
+  if (!q || !state.file) {
+    el.searchCount.textContent = '';
+    return;
+  }
+
+  const rawLines = state.file.content.replace(/\r\n/g, '\n').split('\n');
+  for (let i = 0; i < rawLines.length; i++) {
+    if (rawLines[i].toLowerCase().includes(q)) {
+      state.searchMatches.push(i + 1);
+    }
+  }
+
+  if (state.searchMatches.length === 0) {
+    el.searchCount.textContent = '0 совпадений';
+    return;
+  }
+
+  state.searchIndex = 0;
+  el.searchCount.textContent = `1 / ${state.searchMatches.length}`;
+  if (jumpFirst) {
+    scrollToLine(state.searchMatches[0]);
+  }
+}
+
+function jumpSearch(delta) {
+  if (state.searchMatches.length === 0) return;
+  state.searchIndex = (state.searchIndex + delta + state.searchMatches.length) % state.searchMatches.length;
+  el.searchCount.textContent = `${state.searchIndex + 1} / ${state.searchMatches.length}`;
+  scrollToLine(state.searchMatches[state.searchIndex]);
+}
+
+async function openFile(filePath, targetLine = null) {
+  setStatus(`Чтение ${filePath}...`);
+  try {
+    const res = await app.callServerTool({
+      name: 'read_bsl_file',
+      arguments: { filePath },
+    });
+    if (res.isError) {
+      setStatus(res.content?.[0]?.text || 'Ошибка чтения файла');
+      return;
+    }
+    state.file = res.structuredContent;
+    state.activeLine = targetLine;
+    renderCode();
+    if (targetLine) scrollToLine(targetLine);
+    setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}`);
+  } catch (err) {
+    setStatus(`Ошибка: ${err.message}`);
+  }
+}
+
+async function openDirectory(dirPath) {
+  setStatus(`Открытие папки ${dirPath}...`);
+  try {
+    const res = await app.callServerTool({
+      name: 'list_directory',
+      arguments: { dirPath, bslOnly: state.prefs.bslOnly },
+    });
+    if (res.isError) {
+      setStatus(res.content?.[0]?.text || 'Ошибка чтения папки');
+      return;
+    }
+    const sc = res.structuredContent;
+    state.dirListing = sc.dirListing;
+    state.quickFiles = sc.quickFiles || [];
+    if (sc.folders) state.folders = sc.folders;
+    if (sc.selectedFolder !== undefined) state.selectedFolder = sc.selectedFolder;
+    renderFolderSelect();
+    el.pathInput.value = state.dirListing.dirPath;
+    renderSideList();
+    setStatus(`Папка: ${state.dirListing.dirPath} (${state.quickFiles.length} модулей)`);
+  } catch (err) {
+    setStatus(`Ошибка: ${err.message}`);
+  }
+}
+
+async function openPathFromInput() {
+  const val = (el.pathInput.value || '').trim();
+  if (!val) return;
+  if (/\.(bsl|os|xml|md|txt)$/i.test(val)) {
+    await openFile(val);
+  } else {
+    await openDirectory(val);
+  }
+}
+
+async function applyPayload(payload) {
+  if (!payload) return;
+  if (payload.prefs) {
+    state.prefs = { ...state.prefs, ...payload.prefs };
+    applyPrefsToDom();
+  }
+  if (payload.folders) {
+    state.folders = payload.folders;
+  }
+  if (payload.selectedFolder !== undefined) {
+    state.selectedFolder = payload.selectedFolder;
+  }
+  renderFolderSelect();
+  if (payload.dirListing) {
+    state.dirListing = payload.dirListing;
+  }
+  if (payload.quickFiles) {
+    state.quickFiles = payload.quickFiles;
+  }
+  state.fromChat = Boolean(payload.fromChat);
+  state.batchTitle = payload.batchTitle || '';
+  state.highlightedFiles = new Map();
+  if (Array.isArray(payload.highlightedFiles)) {
+    for (const hf of payload.highlightedFiles) {
+      if (hf && hf.path) {
+        state.highlightedFiles.set(hf.path.toLowerCase(), hf);
+      }
+    }
+  }
+  renderModeBadge();
+  if (payload.file) {
+    if (payload.deferredLoad) {
+      await openFile(payload.file.filePath, payload.targetLine);
+    } else {
+      state.file = payload.file;
+      state.activeLine = payload.targetLine || null;
+      renderCode();
+      if (payload.targetLine) scrollToLine(payload.targetLine);
+    }
+  } else {
+    renderSideList();
+  }
+  setStatus(state.file ? `Открыт: ${state.file.displayTitle || state.file.fileName}` : 'Выберите файл');
+}
+
+// Обработчики UI
+el.btnSidebar.addEventListener('click', () => {
+  const willHide = !el.sidebar.classList.contains('hidden');
+  el.sidebar.classList.toggle('hidden', willHide);
+  el.sidebarResizer.classList.toggle('hidden', willHide);
+  el.btnSidebar.classList.toggle('active', !willHide);
+});
+
+// Растягивание левой панели (Модули / Структура / Папка) мышью
+(function initSidebarResizer() {
+  let startX = 0;
+  let startWidth = 260;
+  let dragging = false;
+
+  el.sidebarResizer.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    startWidth = el.sidebar.getBoundingClientRect().width;
+    el.sidebarResizer.classList.add('dragging');
+    document.body.classList.add('resizing');
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const maxW = Math.max(240, Math.floor(window.innerWidth * 0.7));
+    const nextW = Math.min(maxW, Math.max(160, Math.round(startWidth + (e.clientX - startX))));
+    el.sidebar.style.width = `${nextW}px`;
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    el.sidebarResizer.classList.remove('dragging');
+    document.body.classList.remove('resizing');
+    const finalW = Math.round(el.sidebar.getBoundingClientRect().width);
+    if (finalW >= 160) {
+      persistPrefs({ sidebarWidth: finalW });
+    }
+  });
+})();
+
+el.themeSelect.addEventListener('change', () => {
+  persistPrefs({ theme: el.themeSelect.value });
+  renderCode();
+});
+
+el.btnQueries.addEventListener('click', () => {
+  persistPrefs({ highlightQueries: !state.prefs.highlightQueries });
+  renderCode();
+});
+
+el.btnWrap.addEventListener('click', () => {
+  persistPrefs({ wordWrap: !state.prefs.wordWrap });
+});
+
+el.btnFontMinus.addEventListener('click', () => {
+  const next = Math.max(10, (state.prefs.fontSize || 13) - 1);
+  persistPrefs({ fontSize: next });
+});
+
+el.btnFontPlus.addEventListener('click', () => {
+  const next = Math.min(20, (state.prefs.fontSize || 13) + 1);
+  persistPrefs({ fontSize: next });
+});
+
+el.btnReload.addEventListener('click', () => {
+  if (state.file) openFile(state.file.filePath, state.activeLine);
+});
+
+el.btnCopy.addEventListener('click', async () => {
+  if (!state.file || !state.file.content) return;
+  try {
+    await navigator.clipboard.writeText(state.file.content);
+    setStatus(`Скопировано в буфер (${state.file.lineCount} стр.)`);
+  } catch {
+    setStatus('Буфер обмена недоступен в iframe; выделите текст и нажмите Ctrl+C');
+  }
+});
+
+el.btnSendCtx.addEventListener('click', async () => {
+  if (!state.canUpdateContext || !state.file) return;
+  const sel = window.getSelection()?.toString()?.trim();
+  const label = state.activeLine
+    ? `${state.file.fileName}:${state.activeLine}`
+    : state.file.fileName;
+  const text = sel
+    ? `Файл ${state.file.filePath} (выделенный фрагмент):\n\`\`\`bsl\n${sel}\n\`\`\``
+    : `Файл ${state.file.filePath}${state.activeLine ? `, строка ${state.activeLine}` : ''}`;
+  try {
+    await app.updateModelContext({
+      content: [
+        {
+          type: 'text',
+          text,
+          _meta: { 'com.google.antigravity/ui': { label } },
+        },
+      ],
+    });
+    setStatus(`Добавлено в контекст чата: ${label}`);
+  } catch (err) {
+    setStatus(`Не удалось добавить в контекст: ${err.message}`);
+  }
+});
+
+el.btnUpDir.addEventListener('click', () => {
+  if (state.dirListing && state.dirListing.parentPath) {
+    openDirectory(state.dirListing.parentPath);
+  }
+});
+
+el.btnOpenPath.addEventListener('click', openPathFromInput);
+el.pathInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') openPathFromInput();
+});
+
+el.folderSelect.addEventListener('change', () => {
+  if (el.folderSelect.value) openDirectory(el.folderSelect.value);
+});
+
+for (const tab of el.sideTabs) {
+  tab.addEventListener('click', () => {
+    state.activeTab = tab.dataset.tab;
+    for (const t of el.sideTabs) t.classList.toggle('active', t === tab);
+    el.sideFilter.value = '';
+    renderSideList();
+    if (state.activeTab === 'outline') {
+      const act = el.sideList.querySelector('.list-item.active');
+      if (act) act.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+    }
+  });
+}
+
+// Автоподсветка текущего метода в Структуре при ручной прокрутке кода
+let scrollRaf = 0;
+let outlineLockedByClick = false;
+const releaseOutlineLock = () => {
+  outlineLockedByClick = false;
+};
+el.codeScroll.addEventListener('wheel', releaseOutlineLock, { passive: true });
+el.codeScroll.addEventListener('mousedown', releaseOutlineLock);
+el.codeScroll.addEventListener('touchstart', releaseOutlineLock, { passive: true });
+window.addEventListener('keydown', (e) => {
+  if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) {
+    outlineLockedByClick = false;
+  }
+});
+el.codeScroll.addEventListener('scroll', () => {
+  if (outlineLockedByClick) return;
+  if (scrollRaf) return;
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0;
+    if (outlineLockedByClick) return;
+    if (!state.file || !state.outline || state.outline.length === 0) return;
+    const topLine = getTopVisibleLine();
+    updateActiveOutlineForLine(topLine, true);
+  });
+});
+
+el.sideFilter.addEventListener('input', renderSideList);
+
+function openGotoBar() {
+  if (!state.file) return;
+  el.searchBar.classList.add('hidden');
+  el.gotoBar.classList.remove('hidden');
+  el.gotoInput.max = String(state.file.lineCount || 1);
+  el.gotoInput.value = state.activeLine ? String(state.activeLine) : '';
+  el.gotoHint.textContent = `1 .. ${state.file.lineCount || 1}`;
+  el.gotoInput.focus();
+  el.gotoInput.select();
+}
+
+function closeGotoBar() {
+  el.gotoBar.classList.add('hidden');
+}
+
+function submitGotoLine() {
+  if (!state.file) return;
+  const maxLine = state.file.lineCount || 1;
+  const parsed = parseInt(el.gotoInput.value, 10);
+  if (Number.isNaN(parsed)) return;
+  const clamped = Math.min(maxLine, Math.max(1, parsed));
+  scrollToLine(clamped, { align: 'center' });
+  closeGotoBar();
+}
+
+el.btnSearch.addEventListener('click', () => {
+  closeGotoBar();
+  el.searchBar.classList.toggle('hidden');
+  if (!el.searchBar.classList.contains('hidden')) {
+    el.searchInput.focus();
+    el.searchInput.select();
+  }
+});
+
+el.btnGotoGo.addEventListener('click', submitGotoLine);
+el.btnGotoClose.addEventListener('click', closeGotoBar);
+el.gotoInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    submitGotoLine();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeGotoBar();
+  }
+});
+
+el.btnDiff.addEventListener('click', () => {
+  const next = state.prefs.showDiff === false;
+  persistPrefs({ showDiff: next });
+});
+
+el.btnSearchClose.addEventListener('click', () => {
+  el.searchBar.classList.add('hidden');
+  runSearch('', false);
+});
+
+el.searchInput.addEventListener('input', () => runSearch(el.searchInput.value, true));
+el.searchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    jumpSearch(e.shiftKey ? -1 : 1);
+  } else if (e.key === 'Escape') {
+    el.searchBar.classList.add('hidden');
+  }
+});
+el.btnSearchNext.addEventListener('click', () => jumpSearch(1));
+el.btnSearchPrev.addEventListener('click', () => jumpSearch(-1));
+
+el.btnFoldAll.addEventListener('click', collapseAll);
+el.btnUnfoldAll.addEventListener('click', expandAll);
+
+window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyF') {
+    e.preventDefault();
+    closeGotoBar();
+    el.searchBar.classList.remove('hidden');
+    el.searchInput.focus();
+    el.searchInput.select();
+    return;
+  }
+
+  // Ctrl+G - быстрый переход к номеру строки (работает на любой раскладке)
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyG') {
+    e.preventDefault();
+    openGotoBar();
+    return;
+  }
+
+  // Ctrl+Alt+P - как в Конфигураторе 1С: фокус на списке процедур и функций (Структура)
+  if (e.ctrlKey && e.altKey && e.code === 'KeyP') {
+    e.preventDefault();
+    el.sidebar.classList.remove('hidden');
+    el.sidebarResizer.classList.remove('hidden');
+    el.btnSidebar.classList.add('active');
+    state.activeTab = 'outline';
+    for (const t of el.sideTabs) t.classList.toggle('active', t.dataset.tab === 'outline');
+    renderSideList();
+    el.sideFilter.focus();
+    el.sideFilter.select();
+    return;
+  }
+
+  // Горячие клавиши сворачивания как в Конфигураторе 1С:
+  // Ctrl+Num+ / Ctrl+Num- - развернуть/свернуть текущий метод или область
+  // Ctrl+Shift+Num+ / Ctrl+Shift+Num- - развернуть/свернуть все
+  if (e.ctrlKey && !e.altKey && (e.code === 'NumpadAdd' || e.code === 'NumpadSubtract')) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.code === 'NumpadAdd') {
+      if (e.shiftKey) expandAll();
+      else expandCurrent();
+    } else {
+      if (e.shiftKey) collapseAll();
+      else collapseCurrent();
+    }
+  }
+}, true);
+
+// Регистрация обработчиков MCP Apps ДО connect()
+app.ontoolinput = ({ arguments: args }) => {
+  if (args && args.path) {
+    setStatus(`Загрузка ${args.path}...`);
+  }
+};
+
+app.ontoolresult = (result) => {
+  if (result && result.structuredContent) {
+    applyPayload(result.structuredContent);
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+async function init() {
+  applyPrefsToDom();
+  try {
+    await app.connect();
+    const ctx = app.getHostContext();
+    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    const caps = app.getHostCapabilities();
+    if (caps?.updateModelContext) {
+      state.canUpdateContext = true;
+      el.btnSendCtx.style.display = 'inline-flex';
+    }
+    state.surfaceMode = caps?.updateModelContext || caps?.message ? 'panel' : 'global';
+    renderModeBadge();
+  } catch (err) {
+    setStatus(`Ошибка подключения MCP App: ${err.message}`);
+  }
+}
+
+init();

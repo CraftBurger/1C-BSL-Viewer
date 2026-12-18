@@ -1,0 +1,15 @@
+{
+  "name": "bsl-viewer",
+  "displayName": "1C BSL Viewer",
+  "version": "1.0.0",
+  "author": "CraftBurger",
+  "homepage": "https://github.com/CraftBurger/1C-BSL-Viewer",
+  "repository": "https://github.com/CraftBurger/1C-BSL-Viewer",
+  "description": "Просмотрщик модулей 1С (.bsl/.os) с подсветкой синтаксиса как в Конфигураторе 1С (BSL и язык запросов SDBL), деревом файлов и оглавлением по областям и методам.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Открой модули текущей задачи в 1C BSL Viewer",
+    "Покажи ObjectModule и ManagerModule обработки в 1C BSL Viewer",
+    "Открой папку с исходниками 1С в 1C BSL Viewer"
+  ]
+}

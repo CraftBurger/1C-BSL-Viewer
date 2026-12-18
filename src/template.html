@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>1C BSL Viewer</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body class="theme-configurator">
+  <div class="app-shell">
+    <div class="toolbar">
+      <span class="brand">1С BSL</span>
+      <span class="mode-badge" id="modeBadge" title="Режим работы просмотрщика">Панель чата</span>
+      <div class="toolbar-group">
+        <button class="btn active" id="btnSidebar" title="Показать/скрыть панель файлов и структуры">Панель</button>
+        <button class="btn active" id="btnQueries" title="Подсвечивать язык запросов 1С внутри строк">Запросы</button>
+        <button class="btn" id="btnWrap" title="Перенос длинных строк">Перенос</button>
+        <button class="btn active" id="btnDiff" title="Показать/скрыть подсветку измененных строк (Git / правки в сессии)">Подсветка изменений</button>
+      </div>
+      <div class="toolbar-group">
+        <button class="btn" id="btnFontMinus" title="Уменьшить шрифт">A-</button>
+        <button class="btn" id="btnFontPlus" title="Увеличить шрифт">A+</button>
+        <button class="btn" id="btnSearch" title="Поиск по файлу (Ctrl+F)">Поиск</button>
+        <button class="btn" id="btnFoldAll" title="Свернуть все области, методы и комментарии (Ctrl+Shift+Num-)">Свернуть все</button>
+        <button class="btn" id="btnUnfoldAll" title="Развернуть все области, методы и комментарии (Ctrl+Shift+Num+)">Развернуть все</button>
+      </div>
+      <div class="spacer"></div>
+      <div class="toolbar-group">
+        <button class="btn" id="btnReload" title="Перечитать файл с диска">Обновить</button>
+        <button class="btn" id="btnCopy" title="Скопировать весь код файла в буфер обмена">Копировать</button>
+        <button class="btn" id="btnSendCtx" title="Прикрепить текущий файл/строку к контексту чата" style="display:none">В чат</button>
+        <select class="select-ctrl" id="themeSelect" title="Цветовая схема подсветки">
+          <option value="configurator">Конфигуратор 1С</option>
+          <option value="dark">Темная 1С</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="path-bar" id="pathBar">
+      <button class="btn" id="btnUpDir" title="На уровень вверх">Вверх</button>
+      <input class="path-input" id="pathInput" type="text" placeholder="Путь к .bsl файлу или папке..." />
+      <button class="btn" id="btnOpenPath">Открыть</button>
+      <select class="select-ctrl folder-select" id="folderSelect" title="Перейти к папке или задаче"></select>
+    </div>
+
+    <div class="workspace">
+      <aside class="sidebar" id="sidebar">
+        <div class="side-tabs">
+          <button class="side-tab active" data-tab="quick">Модули</button>
+          <button class="side-tab" data-tab="outline">Структура</button>
+          <button class="side-tab" data-tab="dir">Папка</button>
+        </div>
+        <div class="side-filter">
+          <input id="sideFilter" type="text" placeholder="Фильтр..." />
+        </div>
+        <div class="side-list" id="sideList"></div>
+      </aside>
+      <div class="sidebar-resizer" id="sidebarResizer" title="Потяните, чтобы изменить ширину панели"></div>
+
+      <main class="editor-pane">
+        <div class="file-header">
+          <span class="file-title" id="fileTitle">Файл не выбран</span>
+          <span class="file-meta" id="fileMeta"></span>
+        </div>
+
+        <div class="search-bar hidden" id="searchBar">
+          <input id="searchInput" type="text" placeholder="Найти в модуле..." />
+          <button class="btn" id="btnSearchPrev">Назад</button>
+          <button class="btn" id="btnSearchNext">Далее</button>
+          <span class="file-meta" id="searchCount"></span>
+          <button class="btn" id="btnSearchClose">Закрыть</button>
+        </div>
+
+        <div class="search-bar hidden" id="gotoBar">
+          <span class="file-meta">Перейти к строке:</span>
+          <input id="gotoInput" type="number" min="1" placeholder="Номер строки..." style="width:130px" />
+          <button class="btn" id="btnGotoGo">Перейти</button>
+          <span class="file-meta" id="gotoHint"></span>
+          <button class="btn" id="btnGotoClose">Закрыть</button>
+        </div>
+
+        <div class="code-scroll" id="codeScroll">
+          <div class="empty-state" id="emptyState">
+            Выберите .bsl файл в панели слева или введите путь сверху.
+          </div>
+          <table class="code-table" id="codeTable" style="display:none">
+            <tbody id="codeBody"></tbody>
+          </table>
+        </div>
+      </main>
+    </div>
+
+    <div class="status-bar">
+      <span id="statusLeft">Готов</span>
+      <span id="statusRight">BSL / SDBL</span>
+    </div>
+  </div>
+
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>

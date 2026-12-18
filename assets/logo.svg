@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Фирменный градиент 1С: теплый золотисто-желтый -->
+    <linearGradient id="bgYellow" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FFE64D"/>
+      <stop offset="52%" stop-color="#FFD000"/>
+      <stop offset="100%" stop-color="#F0A500"/>
+    </linearGradient>
+    <!-- Мягкий верхний блик -->
+    <linearGradient id="topGloss" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <!-- Фирменный красный градиент 1С -->
+    <linearGradient id="red1c" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E11D24"/>
+      <stop offset="100%" stop-color="#B00E14"/>
+    </linearGradient>
+    <!-- Темная плашка редактора кода -->
+    <linearGradient id="codePill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#232B3E"/>
+      <stop offset="100%" stop-color="#131926"/>
+    </linearGradient>
+    <!-- Мягкая тень под 1С и плашкой -->
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#78350F" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+
+  <!-- Внешний скругленный квадрат с безопасным отступом ~9% для светлой и темной темы -->
+  <rect x="22" y="22" width="212" height="212" rx="48" fill="url(#bgYellow)" stroke="#D98A00" stroke-width="4"/>
+
+  <!-- Внутренний верхний блик -->
+  <path d="M70 26 H186 A44 44 0 0 1 230 70 V96 C195 112 61 112 26 96 V70 A44 44 0 0 1 70 26 Z" fill="url(#topGloss)"/>
+
+  <!-- Векторный знак 1С (геометрически точные контуры, не зависят от шрифтов) -->
+  <g filter="url(#softShadow)">
+    <!-- Цифра 1 -->
+    <path d="M61 76 L80 57 H97 V147 H80 V81 L72 89 Z" fill="url(#red1c)" stroke="url(#red1c)" stroke-width="4" stroke-linejoin="round"/>
+    <!-- Буква С (идеальная дуга с круглыми окончаниями) -->
+    <path d="M187.5 76.5 A36.5 36.5 0 1 0 187.5 127.5" fill="none" stroke="url(#red1c)" stroke-width="21" stroke-linecap="round"/>
+    <!-- Фирменный тонкий красный акцент под 1С -->
+    <rect x="64" y="154" width="128" height="4" rx="2" fill="#D51317" opacity="0.25"/>
+  </g>
+
+  <!-- Темная плашка с подсветкой кода < BSL > -->
+  <g filter="url(#softShadow)">
+    <rect x="40" y="166" width="176" height="48" rx="16" fill="url(#codePill)" stroke="#334155" stroke-width="2"/>
+    <!-- Скобки кода в цветах синтаксиса Конфигуратора 1С -->
+    <path d="M70 179 L58 187 L70 195" fill="none" stroke="#60A5FA" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M186 179 L198 187 L186 195" fill="none" stroke="#F87171" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Буквы BSL -->
+    <text x="129.5" y="197" text-anchor="middle" font-family="Consolas, 'Cascadia Code', 'Segoe UI', monospace" font-weight="800" font-size="29" fill="#F8FAFC" letter-spacing="3">BSL</text>
+    <!-- Тонкая полоска цветов синтаксиса внизу плашки (синий ключевое слово / зеленый комментарий / красный оператор) -->
+    <rect x="68" y="205" width="36" height="3.5" rx="1.75" fill="#60A5FA"/>
+    <rect x="110" y="205" width="36" height="3.5" rx="1.75" fill="#4ADE80"/>
+    <rect x="152" y="205" width="36" height="3.5" rx="1.75" fill="#F87171"/>
+  </g>
+</svg>
