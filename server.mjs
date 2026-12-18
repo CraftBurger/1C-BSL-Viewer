@@ -47,7 +47,11 @@ function loadPrefs() {
   const defaults = {
     theme: 'configurator',
     highlightQueries: true,
+    fontFamily: 'courier',
     fontSize: 13,
+    lineHeight: 1.25,
+    foldCommentsOnOpen: true,
+    showDiff: true,
     wordWrap: false,
     bslOnly: true,
     sidebarWidth: 260,
@@ -117,39 +121,57 @@ function inferWorkspaceRootFromPath(inputPath) {
     return '';
   }
 
-  // Если путь внутри выгрузки src/cf, поднимаемся к корню репозитория конфигурации
-  const srcCfMarker = `${path.sep}src${path.sep}cf`;
-  const markerIdx = cur.toLowerCase().indexOf(srcCfMarker.toLowerCase());
-  if (markerIdx > 0) {
-    const repoRoot = cur.slice(0, markerIdx);
-    if (fs.existsSync(repoRoot)) cur = repoRoot;
+  // Строим цепочку предков от корня диска вниз до текущего каталога
+  const chain = [];
+  let p = cur;
+  while (true) {
+    chain.unshift(p);
+    const parent = path.dirname(p);
+    if (parent === p) break;
+    p = parent;
   }
 
-  for (let step = 0; step < 6; step++) {
-    const base = path.basename(cur);
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-
+  // 1. Самая верхняя папка формата эпика/задачи (KEY-1234) -> ее родитель является корнем рабочего пространства
+  for (let i = 1; i < chain.length; i++) {
+    const base = path.basename(chain[i]);
     if (/^[A-ZА-Я]+-\d+/i.test(base)) {
-      cur = parent;
-      continue;
+      const wsRoot = chain[i - 1];
+      if (isUsableWorkspaceDir(wsRoot)) return wsRoot;
+      return chain[i];
     }
-    const baseLow = base.toLowerCase();
-    if (baseLow === 'ext' || baseLow === 'form' || baseLow === 'code' || baseLow === 'inserts') {
-      cur = parent;
-      continue;
-    }
+  }
+
+  // 2. Если в пути есть выгрузка конфигурации 1С (src/cf или Configuration.xml)
+  for (let i = 1; i < chain.length; i++) {
+    const dir = chain[i];
     if (
-      fs.existsSync(path.join(cur, 'src', 'cf')) ||
-      fs.existsSync(path.join(cur, 'Configuration.xml'))
+      fs.existsSync(path.join(dir, 'src', 'cf')) ||
+      fs.existsSync(path.join(dir, 'Configuration.xml'))
     ) {
-      const grandParent = path.dirname(parent);
+      const parent = chain[i - 1];
+      const grandParent = i >= 2 ? chain[i - 2] : parent;
       if (grandParent !== parent && isUsableWorkspaceDir(parent)) {
         return parent;
       }
-      return cur;
+      return dir;
     }
-    break;
+  }
+
+  // 3. Иначе поднимаемся выше служебных подпапок метаданных 1С
+  for (let i = chain.length - 1; i >= 1; i--) {
+    const base = path.basename(chain[i]);
+    const baseLow = base.toLowerCase();
+    if (
+      baseLow === 'ext' ||
+      baseLow === 'form' ||
+      baseLow === 'forms' ||
+      baseLow === 'commands' ||
+      baseLow === 'code' ||
+      baseLow === 'inserts' ||
+      META_DIR_MAP[base]
+    ) {
+      cur = chain[i - 1];
+    }
   }
   return cur;
 }
@@ -336,6 +358,7 @@ function describe1CModule(filePath) {
 
   let objectTitle = '';
   let moduleTitle = '';
+  let isCommonModule = false;
 
   // Ищем стандартный каталог метаданных в пути
   for (let i = 0; i < parts.length - 1; i++) {
@@ -344,13 +367,17 @@ function describe1CModule(filePath) {
       objectTitle = `${ruKind}.${parts[i + 1]}`;
       // Проверяем, не форма ли это: .../<Obj>/Forms/<FormName>/Ext/Form/Module.bsl
       const formsIdx = parts.indexOf('Forms', i + 2);
+      const cmdsIdx = parts.indexOf('Commands', i + 2);
       if (formsIdx !== -1 && parts[formsIdx + 1] && lowBase === 'module.bsl') {
         moduleTitle = `Модуль формы (${parts[formsIdx + 1]})`;
+      } else if (cmdsIdx !== -1 && parts[cmdsIdx + 1] && lowBase === 'commandmodule.bsl') {
+        moduleTitle = `Модуль команды (${parts[cmdsIdx + 1]})`;
       } else if (parts[i] === 'CommonModules' && lowBase === 'module.bsl') {
-        moduleTitle = '';
+        isCommonModule = true;
+        moduleTitle = 'Общий модуль';
       } else if (parts[i] === 'CommonForms' && lowBase === 'module.bsl') {
         moduleTitle = 'Модуль формы';
-      } else if (parts[i] === 'Commands' || parts[i] === 'CommonCommands') {
+      } else if (parts[i] === 'CommonCommands') {
         moduleTitle = 'Модуль команды';
       } else if (MODULE_NAME_MAP[lowBase]) {
         moduleTitle = MODULE_NAME_MAP[lowBase];
@@ -377,9 +404,9 @@ function describe1CModule(filePath) {
   }
 
   const displayTitle = objectTitle
-    ? moduleTitle
-      ? `${objectTitle} - ${moduleTitle}`
-      : objectTitle
+    ? isCommonModule || !moduleTitle
+      ? objectTitle
+      : `${objectTitle} - ${moduleTitle}`
     : moduleTitle;
   return {
     objectTitle,
@@ -798,7 +825,7 @@ function resolveInitialTarget(inputPath, prefs, rootDir) {
 }
 
 const server = new Server(
-  { name: 'bsl-viewer', version: '1.0.1' },
+  { name: 'bsl-viewer', version: '1.1.0' },
   { capabilities: { tools: {}, resources: {} } }
 );
 
@@ -1003,7 +1030,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       );
 
       const initialPath = args.path || (highlightedFiles.length > 0 ? highlightedFiles[0].path : '');
-      const rootDir = resolveRootDir(prefs, initialPath);
+      const rootDir = resolveRootDir(prefs, (typeof args.dir === 'string' && args.dir.trim()) || initialPath);
       const folders = getFolderHierarchy(rootDir);
       const target = resolveInitialTarget(initialPath, prefs, rootDir);
 

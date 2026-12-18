@@ -5,11 +5,21 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { extractCommentFolds, extractOutline, highlightBslLines } from './bsl-highlighter.js';
 
+const FONT_FAMILY_MAP = {
+  courier: "'Courier New', Courier, monospace",
+  consolas: "Consolas, 'Courier New', monospace",
+  cascadia: "'Cascadia Mono', Consolas, 'Courier New', monospace",
+  jetbrains: "'JetBrains Mono', Consolas, 'Courier New', monospace",
+};
+
 const state = {
   prefs: {
     theme: 'configurator',
     highlightQueries: true,
+    fontFamily: 'courier',
     fontSize: 13,
+    lineHeight: 1.25,
+    foldCommentsOnOpen: true,
     wordWrap: false,
     bslOnly: true,
     sidebarWidth: 260,
@@ -51,8 +61,14 @@ const el = {
   btnFoldAll: document.getElementById('btnFoldAll'),
   btnUnfoldAll: document.getElementById('btnUnfoldAll'),
   btnReload: document.getElementById('btnReload'),
-  btnCopy: document.getElementById('btnCopy'),
   btnSendCtx: document.getElementById('btnSendCtx'),
+  btnSettings: document.getElementById('btnSettings'),
+  settingsPopover: document.getElementById('settingsPopover'),
+  fontFamilySelect: document.getElementById('fontFamilySelect'),
+  fontSizeVal: document.getElementById('fontSizeVal'),
+  lineHeightSelect: document.getElementById('lineHeightSelect'),
+  chkFoldComments: document.getElementById('chkFoldComments'),
+  btnResetSettings: document.getElementById('btnResetSettings'),
   btnUpDir: document.getElementById('btnUpDir'),
   pathInput: document.getElementById('pathInput'),
   btnOpenPath: document.getElementById('btnOpenPath'),
@@ -83,7 +99,7 @@ const el = {
   statusRight: document.getElementById('statusRight'),
 };
 
-const app = new App({ name: '1C BSL Viewer', version: '1.0.1' }, {});
+const app = new App({ name: '1C BSL Viewer', version: '1.1.0' }, {});
 
 function setStatus(msg) {
   el.statusLeft.textContent = msg;
@@ -99,7 +115,16 @@ function applyPrefsToDom() {
   const showDiff = state.prefs.showDiff !== false;
   if (el.btnDiff) el.btnDiff.classList.toggle('active', showDiff);
   if (el.codeTable) el.codeTable.classList.toggle('diff-hidden', !showDiff);
-  document.documentElement.style.setProperty('--code-size', `${state.prefs.fontSize || 13}px`);
+  const fontKey = FONT_FAMILY_MAP[state.prefs.fontFamily] ? state.prefs.fontFamily : 'courier';
+  const fontSize = state.prefs.fontSize || 13;
+  const lineHeight = Number(state.prefs.lineHeight) || 1.25;
+  document.documentElement.style.setProperty('--code-font', FONT_FAMILY_MAP[fontKey]);
+  document.documentElement.style.setProperty('--code-size', `${fontSize}px`);
+  document.documentElement.style.setProperty('--code-line-height', String(lineHeight));
+  if (el.fontFamilySelect) el.fontFamilySelect.value = fontKey;
+  if (el.fontSizeVal) el.fontSizeVal.textContent = `${fontSize} px`;
+  if (el.lineHeightSelect) el.lineHeightSelect.value = String(lineHeight);
+  if (el.chkFoldComments) el.chkFoldComments.checked = state.prefs.foldCommentsOnOpen !== false;
   if (typeof state.prefs.sidebarWidth === 'number' && state.prefs.sidebarWidth >= 160) {
     el.sidebar.style.width = `${state.prefs.sidebarWidth}px`;
   }
@@ -297,7 +322,7 @@ function renderCode() {
   el.fileTitle.textContent = (matchedHighlighted && matchedHighlighted.label) || f.displayTitle || f.filePath;
   el.fileTitle.title = f.filePath;
   el.fileMeta.textContent = `${f.lineCount} стр. | ${(f.sizeBytes / 1024).toFixed(1)} КБ`;
-  el.pathInput.value = f.filePath;
+  el.pathInput.value = (state.dirListing && state.dirListing.dirPath) || f.dirPath || '';
 
   const { htmlLines } = highlightBslLines(f.content, {
     highlightQueries: state.prefs.highlightQueries,
@@ -311,11 +336,13 @@ function renderCode() {
       state.foldMap.set(it.line, it);
     }
   }
+  const foldCommentsOnOpen = state.prefs.foldCommentsOnOpen !== false;
   for (const cf of commentFolds) {
     if (cf.endLine > cf.line && !state.foldMap.has(cf.line)) {
       state.foldMap.set(cf.line, cf);
-      // При открытии модуля многострочные комментарии сразу свернуты
-      state.foldedLines.add(cf.line);
+      if (foldCommentsOnOpen) {
+        state.foldedLines.add(cf.line);
+      }
     }
   }
 
@@ -948,6 +975,7 @@ async function applyPayload(payload) {
   renderFolderSelect();
   if (payload.dirListing) {
     state.dirListing = payload.dirListing;
+    el.pathInput.value = state.dirListing.dirPath || '';
   }
   if (payload.quickFiles) {
     state.quickFiles = payload.quickFiles;
@@ -1020,8 +1048,54 @@ el.btnSidebar.addEventListener('click', () => {
   });
 })();
 
+function closeSettingsPopover() {
+  if (el.settingsPopover) el.settingsPopover.classList.add('hidden');
+  if (el.btnSettings) el.btnSettings.classList.remove('active');
+}
+
+el.btnSettings.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const willOpen = el.settingsPopover.classList.contains('hidden');
+  el.settingsPopover.classList.toggle('hidden', !willOpen);
+  el.btnSettings.classList.toggle('active', willOpen);
+});
+
+el.settingsPopover.addEventListener('click', (e) => {
+  e.stopPropagation();
+});
+
+document.addEventListener('click', () => {
+  if (!el.settingsPopover.classList.contains('hidden')) {
+    closeSettingsPopover();
+  }
+});
+
 el.themeSelect.addEventListener('change', () => {
   persistPrefs({ theme: el.themeSelect.value });
+  renderCode();
+});
+
+el.fontFamilySelect.addEventListener('change', () => {
+  persistPrefs({ fontFamily: el.fontFamilySelect.value });
+});
+
+el.lineHeightSelect.addEventListener('change', () => {
+  persistPrefs({ lineHeight: Number(el.lineHeightSelect.value) || 1.25 });
+});
+
+el.chkFoldComments.addEventListener('change', () => {
+  persistPrefs({ foldCommentsOnOpen: el.chkFoldComments.checked });
+  renderCode();
+});
+
+el.btnResetSettings.addEventListener('click', () => {
+  persistPrefs({
+    theme: 'configurator',
+    fontFamily: 'courier',
+    fontSize: 13,
+    lineHeight: 1.25,
+    foldCommentsOnOpen: true,
+  });
   renderCode();
 });
 
@@ -1040,7 +1114,7 @@ el.btnFontMinus.addEventListener('click', () => {
 });
 
 el.btnFontPlus.addEventListener('click', () => {
-  const next = Math.min(20, (state.prefs.fontSize || 13) + 1);
+  const next = Math.min(22, (state.prefs.fontSize || 13) + 1);
   persistPrefs({ fontSize: next });
 });
 
@@ -1048,13 +1122,22 @@ el.btnReload.addEventListener('click', () => {
   if (state.file) openFile(state.file.filePath, state.activeLine);
 });
 
-el.btnCopy.addEventListener('click', async () => {
-  if (!state.file || !state.file.content) return;
-  try {
-    await navigator.clipboard.writeText(state.file.content);
-    setStatus(`Скопировано в буфер (${state.file.lineCount} стр.)`);
-  } catch {
-    setStatus('Буфер обмена недоступен в iframe; выделите текст и нажмите Ctrl+C');
+let allCodeSelected = false;
+let ignoreNextSelectionChange = false;
+document.addEventListener('selectionchange', () => {
+  if (ignoreNextSelectionChange) {
+    ignoreNextSelectionChange = false;
+    return;
+  }
+  allCodeSelected = false;
+});
+
+document.addEventListener('copy', (e) => {
+  if (!allCodeSelected || !state.file || typeof state.file.content !== 'string') return;
+  if (e.clipboardData) {
+    e.preventDefault();
+    e.clipboardData.setData('text/plain', state.file.content);
+    setStatus(`Скопирован весь модуль (${state.file.lineCount} стр.)`);
   }
 });
 
@@ -1304,6 +1387,30 @@ el.btnFoldAll.addEventListener('click', collapseAll);
 el.btnUnfoldAll.addEventListener('click', expandAll);
 
 window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && el.settingsPopover && !el.settingsPopover.classList.contains('hidden')) {
+    closeSettingsPopover();
+    return;
+  }
+
+  // Ctrl+A вне полей ввода выделяет только код модуля (без панелей интерфейса),
+  // а Ctrl+C после него копирует полный исходник модуля включая свернутые блоки
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'KeyA') {
+    const activeTag = (document.activeElement?.tagName || '').toLowerCase();
+    if (activeTag !== 'input' && activeTag !== 'textarea' && state.file && el.codeBody.rows.length > 0) {
+      e.preventDefault();
+      const sel = window.getSelection ? window.getSelection() : null;
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el.codeBody);
+        allCodeSelected = true;
+        ignoreNextSelectionChange = true;
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      return;
+    }
+  }
+
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyF') {
     e.preventDefault();
     openSearchBar(false);

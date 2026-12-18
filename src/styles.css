@@ -6,8 +6,10 @@
   --ui-border: var(--color-border-primary, #d0d7de);
   --ui-accent: #d51317;
   --ui-accent-soft: rgba(213, 19, 23, 0.1);
-  --code-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  --ui-mono: 'Cascadia Mono', Consolas, 'Segoe UI', monospace;
+  --code-font: 'Courier New', Courier, monospace;
   --code-size: 13px;
+  --code-line-height: 1.25;
 }
 
 /* Каноническая светлая тема Конфигуратора 1С:Предприятие 8.3 */
@@ -179,6 +181,83 @@ body {
   gap: 4px;
 }
 
+.settings-anchor {
+  position: relative;
+}
+
+.settings-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: 280px;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: var(--ui-bg);
+  color: var(--ui-text);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.settings-popover.hidden {
+  display: none;
+}
+
+.settings-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ui-text);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.settings-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ui-text-muted);
+}
+
+.settings-row .select-ctrl {
+  width: 100%;
+}
+
+.settings-stepper {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-size-val {
+  min-width: 48px;
+  text-align: center;
+  font-family: var(--ui-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-text);
+}
+
+.settings-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ui-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.settings-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 6px;
+  border-top: 1px solid var(--ui-border);
+}
+
 .spacer {
   flex: 1;
 }
@@ -243,7 +322,7 @@ body {
   border-radius: 5px;
   background: var(--ui-bg-2);
   color: var(--ui-text);
-  font-family: var(--code-font);
+  font-family: var(--ui-mono);
   font-size: 12px;
 }
 
@@ -433,9 +512,9 @@ body.resizing {
 
 .item-sub {
   display: block;
-  font-size: 10px;
+  font-size: 10.5px;
   color: var(--ui-text-muted);
-  font-family: var(--code-font);
+  font-family: var(--ui-mono);
 }
 
 .editor-pane {
@@ -460,7 +539,7 @@ body.resizing {
 
 .file-title {
   font-weight: 600;
-  font-family: var(--code-font);
+  font-family: var(--ui-mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -502,7 +581,7 @@ body.resizing {
   background: var(--ed-bg);
   font-family: var(--code-font);
   font-size: var(--code-size);
-  line-height: 1.48;
+  line-height: var(--code-line-height);
   tab-size: 4;
 }
 
@@ -609,16 +688,16 @@ body.resizing {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 13px;
-  height: 13px;
-  margin-top: 3px;
+  width: 12px;
+  height: 12px;
+  margin-top: 2px;
   padding: 0;
   border: 1px solid var(--ed-gutter-text);
   border-radius: 2px;
   background: var(--ed-bg);
   color: var(--ed-gutter-text);
-  font-family: var(--code-font);
-  font-size: 11px;
+  font-family: var(--ui-mono);
+  font-size: 10px;
   line-height: 1;
   cursor: pointer;
 }
@@ -642,6 +721,7 @@ body.resizing {
   border-radius: 3px;
   background: var(--ui-bg-2);
   color: var(--ui-text-muted);
+  font-family: var(--font-sans, 'Segoe UI', system-ui, sans-serif);
   font-size: 11px;
   cursor: pointer;
   user-select: none;

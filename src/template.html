@@ -18,21 +18,58 @@
         <button class="btn active" id="btnDiff" title="Показать/скрыть подсветку измененных строк (Git / правки в сессии)">Подсветка изменений</button>
       </div>
       <div class="toolbar-group">
-        <button class="btn" id="btnFontMinus" title="Уменьшить шрифт">A-</button>
-        <button class="btn" id="btnFontPlus" title="Увеличить шрифт">A+</button>
         <button class="btn" id="btnSearch" title="Поиск по файлу (Ctrl+F)">Поиск</button>
         <button class="btn" id="btnFoldAll" title="Свернуть все области, методы и комментарии (Ctrl+Shift+Num-)">Свернуть все</button>
         <button class="btn" id="btnUnfoldAll" title="Развернуть все области, методы и комментарии (Ctrl+Shift+Num+)">Развернуть все</button>
       </div>
       <div class="spacer"></div>
-      <div class="toolbar-group">
+      <div class="toolbar-group settings-anchor">
         <button class="btn" id="btnReload" title="Перечитать файл с диска">Обновить</button>
-        <button class="btn" id="btnCopy" title="Скопировать весь код файла в буфер обмена">Копировать</button>
         <button class="btn" id="btnSendCtx" title="Прикрепить текущий файл/строку к контексту чата" style="display:none">В чат</button>
-        <select class="select-ctrl" id="themeSelect" title="Цветовая схема подсветки">
-          <option value="configurator">Конфигуратор 1С</option>
-          <option value="dark">Темная 1С</option>
-        </select>
+        <button class="btn" id="btnSettings" title="Настройки темы, шрифта и отображения"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>Настройки</span></button>
+
+        <div class="settings-popover hidden" id="settingsPopover">
+          <div class="settings-title">Настройки отображения</div>
+          <label class="settings-row">
+            <span>Цветовая тема</span>
+            <select class="select-ctrl" id="themeSelect">
+              <option value="configurator">Конфигуратор 1С</option>
+              <option value="dark">Темная 1С</option>
+            </select>
+          </label>
+          <label class="settings-row">
+            <span>Шрифт кода</span>
+            <select class="select-ctrl" id="fontFamilySelect">
+              <option value="courier">Courier New (как в 1С)</option>
+              <option value="consolas">Consolas</option>
+              <option value="cascadia">Cascadia Mono</option>
+              <option value="jetbrains">JetBrains Mono</option>
+            </select>
+          </label>
+          <div class="settings-row">
+            <span>Размер шрифта</span>
+            <div class="settings-stepper">
+              <button class="btn" id="btnFontMinus" type="button" title="Уменьшить шрифт">A-</button>
+              <span class="settings-size-val" id="fontSizeVal">13 px</span>
+              <button class="btn" id="btnFontPlus" type="button" title="Увеличить шрифт">A+</button>
+            </div>
+          </div>
+          <label class="settings-row">
+            <span>Межстрочный интервал</span>
+            <select class="select-ctrl" id="lineHeightSelect">
+              <option value="1.25">Плотный (1.25 - как в 1С)</option>
+              <option value="1.35">Средний (1.35)</option>
+              <option value="1.48">Свободный (1.48)</option>
+            </select>
+          </label>
+          <label class="settings-check">
+            <input type="checkbox" id="chkFoldComments" checked />
+            <span>Сворачивать комментарии при открытии</span>
+          </label>
+          <div class="settings-footer">
+            <button class="btn" id="btnResetSettings" type="button">По умолчанию</button>
+          </div>
+        </div>
       </div>
     </div>
 
