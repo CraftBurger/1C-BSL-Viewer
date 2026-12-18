@@ -1137,6 +1137,54 @@ el.codeScroll.addEventListener('scroll', () => {
   });
 });
 
+// Убираем лишний хвостовой пробел при двойном клике по слову в коде (особенность Chromium на Windows)
+el.codeTable.addEventListener('dblclick', () => {
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+  const raw = sel.toString();
+  if (!raw || !raw.trim() || !/[ \t]$/.test(raw)) return;
+
+  const range = sel.getRangeAt(0).cloneRange();
+  const anchorEl =
+    range.startContainer.nodeType === 1
+      ? range.startContainer
+      : range.startContainer.parentElement;
+  const tdCode = anchorEl ? anchorEl.closest('.line-code') : null;
+  if (!tdCode) return;
+
+  const textNodes = collectCodeTextNodes(tdCode);
+  let endNode = range.endContainer;
+  let endOffset = range.endOffset;
+
+  // Если конечная граница попала на элемент, переводим ее в последний текстовый узел внутри
+  if (endNode.nodeType !== Node.TEXT_NODE) {
+    const idx = textNodes.length - 1;
+    if (idx < 0) return;
+    endNode = textNodes[idx];
+    endOffset = endNode.nodeValue.length;
+  }
+
+  let nodeIdx = textNodes.indexOf(endNode);
+  while (nodeIdx >= 0) {
+    const val = endNode.nodeValue || '';
+    const minOff = endNode === range.startContainer ? range.startOffset : 0;
+    while (endOffset > minOff && /[ \t]/.test(val[endOffset - 1])) {
+      endOffset--;
+    }
+    if (endOffset > minOff || endNode === range.startContainer) {
+      break;
+    }
+    nodeIdx--;
+    if (nodeIdx < 0) break;
+    endNode = textNodes[nodeIdx];
+    endOffset = (endNode.nodeValue || '').length;
+  }
+
+  range.setEnd(endNode, endOffset);
+  sel.removeAllRanges();
+  sel.addRange(range);
+});
+
 el.sideFilter.addEventListener('input', renderSideList);
 
 function openGotoBar() {
