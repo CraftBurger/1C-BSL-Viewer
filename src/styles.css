@@ -709,12 +709,15 @@ body.resizing {
 
 .search-hit {
   background: #ffe066;
-  color: #000000;
+  color: #000000 !important;
   border-radius: 2px;
+  padding: 0 1px;
 }
 
 .search-hit-current {
   background: #ff922b;
-  color: #000000;
+  color: #000000 !important;
   border-radius: 2px;
+  padding: 0 1px;
+  box-shadow: 0 0 0 1px rgba(217, 72, 15, 0.75);
 }

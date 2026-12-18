@@ -694,15 +694,136 @@ function getSelectedCodeInfo() {
   return { text, line };
 }
 
+function clearSearchHighlights() {
+  const marks = el.codeBody.querySelectorAll('mark.search-hit');
+  const touchedParents = new Set();
+  for (const mark of marks) {
+    const parent = mark.parentNode;
+    if (!parent) continue;
+    touchedParents.add(parent);
+    while (mark.firstChild) {
+      parent.insertBefore(mark.firstChild, mark);
+    }
+    parent.removeChild(mark);
+  }
+  for (const parent of touchedParents) {
+    parent.normalize();
+  }
+  const rows = el.codeBody.querySelectorAll('.code-row.search-match');
+  for (const r of rows) {
+    r.classList.remove('search-match');
+  }
+}
+
+function collectCodeTextNodes(tdCode) {
+  const nodes = [];
+  const walker = document.createTreeWalker(tdCode, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+      const parentEl = node.parentElement;
+      if (parentEl && parentEl.closest('.fold-ellipsis')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let current = walker.nextNode();
+  while (current) {
+    nodes.push(current);
+    current = walker.nextNode();
+  }
+  return nodes;
+}
+
+function highlightRowMatches(row, lineNum, queryLower) {
+  const tdCode = row.querySelector('.line-code');
+  if (!tdCode) return [];
+
+  const textNodes = collectCodeTextNodes(tdCode);
+  if (textNodes.length === 0) return [];
+
+  const segments = [];
+  let fullText = '';
+  for (const node of textNodes) {
+    const val = node.nodeValue;
+    const start = fullText.length;
+    fullText += val;
+    segments.push({ node, start, end: fullText.length });
+  }
+
+  const lowerFull = fullText.toLowerCase();
+  const qLen = queryLower.length;
+  const ranges = [];
+  let pos = 0;
+  while (pos <= lowerFull.length - qLen) {
+    const found = lowerFull.indexOf(queryLower, pos);
+    if (found < 0) break;
+    ranges.push({ start: found, end: found + qLen });
+    pos = found + qLen;
+  }
+  if (ranges.length === 0) return [];
+
+  const matches = ranges.map(() => ({ line: lineNum, marks: [] }));
+
+  // Оборачиваем найденные фрагменты с конца строки к началу, чтобы смещения внутри текстовых узлов не сдвигались
+  for (let rIdx = ranges.length - 1; rIdx >= 0; rIdx--) {
+    const range = ranges[rIdx];
+    const marksForRange = [];
+    for (let sIdx = segments.length - 1; sIdx >= 0; sIdx--) {
+      const seg = segments[sIdx];
+      if (seg.end <= range.start || seg.start >= range.end) continue;
+      const localStart = Math.max(0, range.start - seg.start);
+      const localEnd = Math.min(seg.end - seg.start, range.end - seg.start);
+      if (localEnd <= localStart) continue;
+
+      let targetNode = seg.node;
+      if (localEnd < targetNode.nodeValue.length) {
+        targetNode.splitText(localEnd);
+      }
+      if (localStart > 0) {
+        targetNode = targetNode.splitText(localStart);
+      }
+
+      const mark = document.createElement('mark');
+      mark.className = 'search-hit';
+      targetNode.parentNode.insertBefore(mark, targetNode);
+      mark.appendChild(targetNode);
+      marksForRange.unshift(mark);
+    }
+    matches[rIdx].marks = marksForRange;
+  }
+
+  row.classList.add('search-match');
+  return matches;
+}
+
+function applyCurrentSearchHighlight(scrollToMatch = true) {
+  const prevMarks = el.codeBody.querySelectorAll('mark.search-hit-current');
+  for (const m of prevMarks) {
+    m.classList.remove('search-hit-current');
+  }
+  if (state.searchIndex < 0 || state.searchIndex >= state.searchMatches.length) return;
+
+  const match = state.searchMatches[state.searchIndex];
+  for (const m of match.marks) {
+    m.classList.add('search-hit-current');
+  }
+
+  if (scrollToMatch) {
+    scrollToLine(match.line, { align: 'center' });
+    const firstMark = match.marks[0];
+    if (firstMark && typeof firstMark.scrollIntoView === 'function') {
+      firstMark.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
+    }
+  }
+}
+
 function runSearch(query, jumpFirst = true, preferLine = null) {
   state.searchQuery = query;
   state.searchMatches = [];
   state.searchIndex = -1;
 
-  const rows = el.codeBody.querySelectorAll('.code-row.search-match');
-  for (const r of rows) {
-    r.classList.remove('search-match');
-  }
+  clearSearchHighlights();
 
   const q = (query || '').trim().toLowerCase();
   if (!q || !state.file) {
@@ -714,9 +835,12 @@ function runSearch(query, jumpFirst = true, preferLine = null) {
   for (let i = 0; i < rawLines.length; i++) {
     if (rawLines[i].toLowerCase().includes(q)) {
       const ln = i + 1;
-      state.searchMatches.push(ln);
       const row = el.codeBody.rows[i];
-      if (row) row.classList.add('search-match');
+      if (!row) continue;
+      const lineMatches = highlightRowMatches(row, ln, q);
+      for (const m of lineMatches) {
+        state.searchMatches.push(m);
+      }
     }
   }
 
@@ -727,24 +851,22 @@ function runSearch(query, jumpFirst = true, preferLine = null) {
 
   let idx = 0;
   if (preferLine) {
-    const exact = state.searchMatches.indexOf(preferLine);
+    const exact = state.searchMatches.findIndex((m) => m.line === preferLine);
     if (exact >= 0) {
       idx = exact;
     } else {
-      const after = state.searchMatches.findIndex((ln) => ln >= preferLine);
+      const after = state.searchMatches.findIndex((m) => m.line >= preferLine);
       idx = after >= 0 ? after : 0;
     }
   }
 
   state.searchIndex = idx;
   el.searchCount.textContent = `${idx + 1} / ${state.searchMatches.length}`;
-  if (jumpFirst) {
-    const targetLn = state.searchMatches[idx];
-    if (preferLine && targetLn === preferLine) {
-      setActiveLine(targetLn, true);
-    } else {
-      scrollToLine(targetLn);
-    }
+  const targetLn = state.searchMatches[idx].line;
+  const keepPosition = Boolean(preferLine && targetLn === preferLine);
+  applyCurrentSearchHighlight(jumpFirst && !keepPosition);
+  if (jumpFirst && keepPosition) {
+    setActiveLine(targetLn, true);
   }
 }
 
@@ -752,7 +874,7 @@ function jumpSearch(delta) {
   if (state.searchMatches.length === 0) return;
   state.searchIndex = (state.searchIndex + delta + state.searchMatches.length) % state.searchMatches.length;
   el.searchCount.textContent = `${state.searchIndex + 1} / ${state.searchMatches.length}`;
-  scrollToLine(state.searchMatches[state.searchIndex]);
+  applyCurrentSearchHighlight(true);
 }
 
 async function openFile(filePath, targetLine = null) {
@@ -1105,6 +1227,21 @@ window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyF') {
     e.preventDefault();
     openSearchBar(false);
+    return;
+  }
+
+  // F3 - следующее совпадение поиска, Shift+F3 - предыдущее совпадение
+  if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'F3' || e.code === 'F3')) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (state.searchMatches.length > 0) {
+      jumpSearch(e.shiftKey ? -1 : 1);
+    } else if (el.searchInput.value.trim()) {
+      el.searchBar.classList.remove('hidden');
+      runSearch(el.searchInput.value, true);
+    } else {
+      openSearchBar(false);
+    }
     return;
   }
 
