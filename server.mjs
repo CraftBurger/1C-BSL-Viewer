@@ -33,6 +33,7 @@ function parseArgs(argv) {
 const CONFIG = parseArgs(process.argv.slice(2));
 const APP_URI = 'ui://bsl-viewer/app.html';
 const PREFS_FILE = path.join(CONFIG.dataDir, 'prefs.json');
+const DIFF_BASES_FILE = path.join(CONFIG.dataDir, 'diff-bases.json');
 
 const SKIP_DIRS = new Set([
   '.git',
@@ -52,6 +53,8 @@ function loadPrefs() {
     lineHeight: 1.25,
     foldCommentsOnOpen: true,
     showDiff: true,
+    diffBaseDir: 'auto',
+    compareLayout: 'inline',
     wordWrap: false,
     bslOnly: true,
     sidebarWidth: 260,
@@ -417,6 +420,227 @@ function describe1CModule(filePath) {
 
 // Снимки исходного содержимого файлов в рамках сессии (для подсветки правок вне Git)
 const sessionSnapshots = new Map();
+// Зарегистрированные из чата базовые каталоги (dir -> string[]) и явные эталоны файлов (file -> basePath)
+const dirBaseDirsMap = new Map();
+const fileBasePathMap = new Map();
+let diffBasesMtimeMs = -1;
+
+// Синхронизирует сохраненные базовые каталоги diff с диска (переживает перезапуск MCP-сервера и другие окна чата)
+function syncDiffBasesFromDisk() {
+  try {
+    if (!fs.existsSync(DIFF_BASES_FILE)) return;
+    const stat = fs.statSync(DIFF_BASES_FILE);
+    if (stat.mtimeMs === diffBasesMtimeMs) return;
+    const raw = JSON.parse(fs.readFileSync(DIFF_BASES_FILE, 'utf8'));
+    dirBaseDirsMap.clear();
+    fileBasePathMap.clear();
+    if (raw && typeof raw.dirs === 'object' && raw.dirs) {
+      for (const [k, list] of Object.entries(raw.dirs)) {
+        if (Array.isArray(list) && list.length > 0) {
+          dirBaseDirsMap.set(k.toLowerCase(), list.filter((x) => typeof x === 'string' && x.trim()));
+        }
+      }
+    }
+    if (raw && typeof raw.files === 'object' && raw.files) {
+      for (const [k, v] of Object.entries(raw.files)) {
+        if (typeof v === 'string' && v.trim()) {
+          fileBasePathMap.set(k.toLowerCase(), v);
+        }
+      }
+    }
+    diffBasesMtimeMs = stat.mtimeMs;
+  } catch {
+    // Игнорируем ошибку чтения кеша эталонов
+  }
+}
+
+function saveDiffBasesToDisk() {
+  try {
+    // Ограничиваем размер истории (последние 100 каталогов и 300 файлов)
+    const dirEntries = Array.from(dirBaseDirsMap.entries()).slice(-100);
+    const fileEntries = Array.from(fileBasePathMap.entries()).slice(-300);
+    const data = {
+      dirs: Object.fromEntries(dirEntries),
+      files: Object.fromEntries(fileEntries),
+    };
+    fs.mkdirSync(CONFIG.dataDir, { recursive: true });
+    fs.writeFileSync(DIFF_BASES_FILE, JSON.stringify(data, null, 2), 'utf8');
+    diffBasesMtimeMs = fs.statSync(DIFF_BASES_FILE).mtimeMs;
+  } catch {
+    // Ошибка записи кеша эталонов не должна ломать просмотр
+  }
+}
+
+syncDiffBasesFromDisk();
+
+const EXTRA_1C_META_DIRS = new Set([
+  'Subsystems',
+  'DefinedTypes',
+  'SessionParameters',
+  'ScheduledJobs',
+  'EventSubscriptions',
+  'FunctionalOptions',
+  'Roles',
+  'FilterCriteria',
+  'Enums',
+  'DocumentJournals',
+  'CommonAttributes',
+  'SettingsStorages',
+  'CommandGroups',
+  'XDTOPackages',
+  'WSReferences',
+  'IntegrationServices',
+]);
+
+// Извлекает относительный путь внутри структуры выгрузки метаданных 1С (начиная с DataProcessors/, CommonModules/ и т. д.)
+function extract1CMetaRelPath(resolvedPath) {
+  const parts = resolvedPath.split(/[\\/]+/);
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (META_DIR_MAP[parts[i]] || EXTRA_1C_META_DIRS.has(parts[i])) {
+      return parts.slice(i).join(path.sep);
+    }
+  }
+  return '';
+}
+
+function formatBaseLabel(basePath, baseDirUsed = '') {
+  if (baseDirUsed) {
+    const clean = path.resolve(baseDirUsed);
+    const base = path.basename(clean);
+    const parent = path.basename(path.dirname(clean));
+    if (base.toLowerCase() === 'cf' && parent.toLowerCase() === 'src') {
+      const repo = path.basename(path.dirname(path.dirname(clean)));
+      return `${repo}/src/cf`;
+    }
+    if (base.toLowerCase() === 'code' && parent) {
+      return parent;
+    }
+    return base || clean;
+  }
+  const dir = path.dirname(path.resolve(basePath));
+  return path.basename(dir) || path.basename(basePath);
+}
+
+// Возвращает список базовых эталонных файлов для сравнения в порядке приоритета
+// (явный basePath -> ручной diffBaseDir -> baseDirs из чата -> автопоиск конфигурации)
+function resolveBaseFile(resolvedPath, prefs) {
+  syncDiffBasesFromDisk();
+  const lowPath = resolvedPath.toLowerCase();
+  const bases = [];
+  const seenBasePaths = new Set();
+  const pushFoundBase = (fullCand, baseDirUsed = '') => {
+    if (!fullCand) return;
+    const norm = path.resolve(fullCand);
+    const low = norm.toLowerCase();
+    if (low === lowPath || seenBasePaths.has(low)) return;
+    try {
+      if (fs.existsSync(norm) && fs.statSync(norm).isFile()) {
+        seenBasePaths.add(low);
+        bases.push({
+          id: `base:${norm}`,
+          path: norm,
+          label: formatBaseLabel(norm, baseDirUsed),
+        });
+      }
+    } catch {
+      // Игнорируем недоступные пути
+    }
+  };
+
+  // 1. Явно заданный basePath для конкретного файла
+  const explicitBase = fileBasePathMap.get(lowPath);
+  if (explicitBase) {
+    pushFoundBase(explicitBase);
+  }
+
+  const prefBaseDir = typeof prefs?.diffBaseDir === 'string' ? prefs.diffBaseDir.trim() : 'auto';
+  if (prefBaseDir === 'none') {
+    return {
+      basePath: bases[0]?.path || '',
+      baseLabel: bases[0]?.label || '',
+      bases,
+      hadBaseDirs: bases.length > 0,
+    };
+  }
+
+  const candidateDirs = [];
+  const seenDirs = new Set();
+  const pushBaseDir = (d, relRoot = '') => {
+    if (!d) return;
+    const norm = path.resolve(d);
+    const low = norm.toLowerCase();
+    if (seenDirs.has(low) || !fs.existsSync(norm)) return;
+    seenDirs.add(low);
+    candidateDirs.push({ dir: norm, relRoot });
+  };
+
+  // 2. Вручную выбранная пользователем базовая папка в Настройках
+  if (prefBaseDir && prefBaseDir !== 'auto') {
+    pushBaseDir(prefBaseDir);
+  }
+
+  // 3. Базовые каталоги, переданные из чата (baseDirs) для папки задачи (самая глубокая совпадающая папка первой)
+  const matchedEntries = [];
+  for (const [dirKey, baseList] of dirBaseDirsMap.entries()) {
+    if (lowPath === dirKey || lowPath.startsWith(dirKey + path.sep)) {
+      matchedEntries.push({ dirKey, baseList });
+    }
+  }
+  matchedEntries.sort((a, b) => b.dirKey.length - a.dirKey.length);
+  for (const entry of matchedEntries) {
+    for (const bd of entry.baseList) {
+      pushBaseDir(bd, entry.dirKey);
+    }
+  }
+
+  // 4. Автопоиск выгрузки конфигурации 1С (src/cf / Configuration.xml) в рабочем пространстве (в режиме auto)
+  if (prefBaseDir === 'auto' || !prefBaseDir) {
+    const rootDir = resolveRootDir(prefs, resolvedPath);
+    const folders = getFolderHierarchy(rootDir);
+    for (const f of folders) {
+      if (f.group === 'config' && f.level === 0) {
+        pushBaseDir(f.path);
+      }
+    }
+  }
+
+  const metaRel = extract1CMetaRelPath(resolvedPath);
+
+  for (const cand of candidateDirs) {
+    // Не сравниваем каталог с самим собой
+    const candLow = cand.dir.toLowerCase();
+    if (lowPath.startsWith(candLow + path.sep)) continue;
+
+    const relCandidates = [];
+    if (metaRel) {
+      relCandidates.push(metaRel);
+      relCandidates.push(path.join('code', metaRel));
+      relCandidates.push(path.join('src', 'cf', metaRel));
+    }
+    if (cand.relRoot) {
+      const fromDir = path.relative(cand.relRoot, resolvedPath);
+      if (fromDir && !fromDir.startsWith('..')) {
+        relCandidates.push(fromDir);
+        const stripped = fromDir.replace(/^code[\\/]/i, '');
+        if (stripped !== fromDir) relCandidates.push(stripped);
+      }
+    }
+
+    for (const rel of relCandidates) {
+      const fullCand = path.resolve(cand.dir, rel);
+      const beforeCount = bases.length;
+      pushFoundBase(fullCand, cand.dir);
+      if (bases.length > beforeCount) break;
+    }
+  }
+
+  return {
+    basePath: bases[0]?.path || '',
+    baseLabel: bases[0]?.label || '',
+    bases,
+    hadBaseDirs: bases.length > 0 || (candidateDirs.length > 0 && Boolean(metaRel)),
+  };
+}
 
 function parseUnifiedDiffHunks(diffText) {
   const added = [];
@@ -467,6 +691,151 @@ function computeGitDiff(resolvedPath) {
   } catch {
     return null;
   }
+}
+
+// Читает версию файла из Git HEAD (для режима сравнения Было/Стало в Git-репозиториях)
+function readGitHeadContent(resolvedPath) {
+  try {
+    const dir = path.dirname(resolvedPath);
+    const base = path.basename(resolvedPath);
+    const prefix = execFileSync('git', ['-C', dir, 'rev-parse', '--show-prefix'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const gitRel = (prefix ? `${prefix}${base}` : base).replace(/\\/g, '/');
+    let text = execFileSync('git', ['-C', dir, 'show', `HEAD:${gitRel}`], {
+      encoding: 'utf8',
+      timeout: 2000,
+      maxBuffer: 5 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+// Строит компактный список выровненных блоков [type, oldStart, oldCount, newStart, newCount] (1-based)
+function computeAlignedHunks(oldText, newText) {
+  const a = String(oldText || '').replace(/\r\n/g, '\n').split('\n');
+  const b = String(newText || '').replace(/\r\n/g, '\n').split('\n');
+  const hunks = [];
+
+  if (oldText === newText) {
+    if (a.length > 0) hunks.push(['eq', 1, a.length, 1, b.length]);
+    return hunks;
+  }
+
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  if (prefix > 0) {
+    hunks.push(['eq', 1, prefix, 1, prefix]);
+  }
+
+  const aMid = a.slice(prefix, a.length - suffix);
+  const bMid = b.slice(prefix, b.length - suffix);
+
+  if (aMid.length === 0 && bMid.length > 0) {
+    hunks.push(['ins', prefix + 1, 0, prefix + 1, bMid.length]);
+  } else if (bMid.length === 0 && aMid.length > 0) {
+    hunks.push(['del', prefix + 1, aMid.length, prefix + 1, 0]);
+  } else if (aMid.length * bMid.length > 1200000) {
+    hunks.push(['mod', prefix + 1, aMid.length, prefix + 1, bMid.length]);
+  } else if (aMid.length > 0 && bMid.length > 0) {
+    const m = aMid.length;
+    const n = bMid.length;
+    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (aMid[i] === bMid[j]) {
+          dp[i][j] = dp[i + 1][j + 1] + 1;
+        } else {
+          dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+        }
+      }
+    }
+
+    const ops = [];
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        ops.push({ type: 'eq', o: prefix + i + 1, n: prefix + j + 1 });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: 'del', o: prefix + i + 1, n: prefix + j + 1 });
+        i++;
+      } else {
+        ops.push({ type: 'ins', o: prefix + i + 1, n: prefix + j + 1 });
+        j++;
+      }
+    }
+    while (i < m) {
+      ops.push({ type: 'del', o: prefix + i + 1, n: prefix + j + 1 });
+      i++;
+    }
+    while (j < n) {
+      ops.push({ type: 'ins', o: prefix + i + 1, n: prefix + j + 1 });
+      j++;
+    }
+
+    let k = 0;
+    while (k < ops.length) {
+      if (ops[k].type === 'eq') {
+        const oStart = ops[k].o;
+        const nStart = ops[k].n;
+        let cnt = 0;
+        while (k < ops.length && ops[k].type === 'eq') {
+          cnt++;
+          k++;
+        }
+        hunks.push(['eq', oStart, cnt, nStart, cnt]);
+      } else {
+        let oStart = null;
+        let nStart = null;
+        let delCnt = 0;
+        let insCnt = 0;
+        const fallbackO = ops[k].o;
+        const fallbackN = ops[k].n;
+        while (k < ops.length && ops[k].type !== 'eq') {
+          if (ops[k].type === 'del') {
+            if (oStart === null) oStart = ops[k].o;
+            delCnt++;
+          } else {
+            if (nStart === null) nStart = ops[k].n;
+            insCnt++;
+          }
+          k++;
+        }
+        if (delCnt > 0 && insCnt > 0) {
+          hunks.push(['mod', oStart, delCnt, nStart, insCnt]);
+        } else if (delCnt > 0) {
+          hunks.push(['del', oStart, delCnt, fallbackN, 0]);
+        } else if (insCnt > 0) {
+          hunks.push(['ins', fallbackO, 0, nStart, insCnt]);
+        }
+      }
+    }
+  }
+
+  if (suffix > 0) {
+    hunks.push(['eq', a.length - suffix + 1, suffix, b.length - suffix + 1, suffix]);
+  }
+  return hunks;
 }
 
 // Вычисляет построчный diff между базовым снимком сессии и текущим содержимым (для файлов вне Git)
@@ -581,23 +950,241 @@ function computeSessionDiff(oldText, newText) {
   return { source: 'session', added, modified, deletedAfter };
 }
 
-function getFileDiff(resolvedPath, content) {
-  const key = resolvedPath.toLowerCase();
-  const gitDiff = computeGitDiff(resolvedPath);
-  if (gitDiff) {
-    if (!sessionSnapshots.has(key)) sessionSnapshots.set(key, content);
-    return gitDiff;
+function readTextWithoutBom(filePath) {
+  let text = fs.readFileSync(filePath, 'utf8');
+  if (text.charCodeAt(0) === 0xfeff) {
+    text = text.slice(1);
   }
-  if (!sessionSnapshots.has(key)) {
-    sessionSnapshots.set(key, content);
-    return { source: 'none', added: [], modified: [], deletedAfter: [] };
-  }
-  const prev = sessionSnapshots.get(key);
-  const sesDiff = computeSessionDiff(prev, content);
-  return sesDiff || { source: 'none', added: [], modified: [], deletedAfter: [] };
+  return text;
 }
 
-function readBslFile(filePath) {
+function getFileDiff(resolvedPath, content, prefs, preferredBaseId = '') {
+  const key = resolvedPath.toLowerCase();
+  const baseInfo = resolveBaseFile(resolvedPath, prefs);
+  const gitDiff = computeGitDiff(resolvedPath);
+
+  if (!sessionSnapshots.has(key)) {
+    sessionSnapshots.set(key, content);
+  }
+  const prevSession = sessionSnapshots.get(key);
+  const hasSessionDiff = prevSession !== content;
+
+  // Собираем список доступных эталонов (цепочка сравнения)
+  const availableBases = [];
+  if (gitDiff) {
+    availableBases.push({ id: 'git:HEAD', label: 'Git HEAD', path: 'git:HEAD' });
+  }
+  for (const b of baseInfo.bases) {
+    availableBases.push(b);
+  }
+  if (hasSessionDiff) {
+    availableBases.push({ id: 'session', label: 'Начало сессии', path: 'session' });
+  }
+
+  const withMeta = (diffObj, activeBaseId = '') => ({
+    ...diffObj,
+    activeBaseId,
+    availableBases,
+    hasBase: Boolean(activeBaseId) || availableBases.length > 0,
+  });
+
+  // Если пользователь явно выбрал этап из цепочки availableBases
+  if (preferredBaseId) {
+    if (preferredBaseId === 'git:HEAD' && gitDiff) {
+      return withMeta(gitDiff, 'git:HEAD');
+    }
+    if (preferredBaseId === 'session' && hasSessionDiff) {
+      const sesDiff = computeSessionDiff(prevSession, content);
+      if (sesDiff) {
+        return withMeta(
+          baseInfo.hadBaseDirs && baseInfo.bases.length === 0
+            ? { ...sesDiff, source: 'new_session' }
+            : sesDiff,
+          'session'
+        );
+      }
+    }
+    const chosen = baseInfo.bases.find((b) => b.id === preferredBaseId || b.path === preferredBaseId);
+    if (chosen) {
+      try {
+        const baseStat = fs.statSync(chosen.path);
+        if (baseStat.size <= 400 * 1024) {
+          const baseContent = readTextWithoutBom(chosen.path);
+          const baseDiff = computeSessionDiff(baseContent, content);
+          if (baseDiff) {
+            return withMeta(
+              {
+                source: 'base',
+                basePath: chosen.path,
+                baseLabel: chosen.label,
+                added: baseDiff.added,
+                modified: baseDiff.modified,
+                deletedAfter: baseDiff.deletedAfter,
+              },
+              chosen.id
+            );
+          }
+          return withMeta(
+            {
+              source: 'base',
+              basePath: chosen.path,
+              baseLabel: chosen.label,
+              unchanged: true,
+              added: [],
+              modified: [],
+              deletedAfter: [],
+            },
+            chosen.id
+          );
+        }
+      } catch {
+        // Ошибка чтения выбранного эталона -> идем по стандартному приоритету
+      }
+    }
+  }
+
+  // 1. Git diff (если файл находится в Git-репозитории и изменен относительно HEAD)
+  if (gitDiff) {
+    return withMeta(gitDiff, 'git:HEAD');
+  }
+
+  // 2. Сравнение с первым базовым эталоном (basePath / ручной diffBaseDir / baseDirs из чата / выгрузка конфигурации)
+  if (baseInfo.bases.length > 0) {
+    const firstBase = baseInfo.bases[0];
+    try {
+      const baseStat = fs.statSync(firstBase.path);
+      if (baseStat.size <= 400 * 1024) {
+        const baseContent = readTextWithoutBom(firstBase.path);
+        const baseDiff = computeSessionDiff(baseContent, content);
+        if (baseDiff) {
+          return withMeta(
+            {
+              source: 'base',
+              basePath: firstBase.path,
+              baseLabel: firstBase.label,
+              added: baseDiff.added,
+              modified: baseDiff.modified,
+              deletedAfter: baseDiff.deletedAfter,
+            },
+            firstBase.id
+          );
+        }
+        return withMeta(
+          {
+            source: 'base',
+            basePath: firstBase.path,
+            baseLabel: firstBase.label,
+            unchanged: true,
+            added: [],
+            modified: [],
+            deletedAfter: [],
+          },
+          firstBase.id
+        );
+      }
+    } catch {
+      // При ошибке чтения эталона переходим к сравнению внутри сессии
+    }
+  }
+
+  // 3. Сравнение с базовым снимком внутри текущей сессии (удобно после правок и нажатия "Обновить")
+  if (hasSessionDiff) {
+    const sesDiff = computeSessionDiff(prevSession, content);
+    if (sesDiff) {
+      if (baseInfo.hadBaseDirs) {
+        return withMeta({ ...sesDiff, source: 'new_session' }, 'session');
+      }
+      return withMeta(sesDiff, 'session');
+    }
+  }
+  if (baseInfo.hadBaseDirs) {
+    return withMeta(
+      { source: 'new', basePath: '', baseLabel: '', added: [], modified: [], deletedAfter: [] },
+      ''
+    );
+  }
+  return withMeta({ source: 'none', added: [], modified: [], deletedAfter: [] }, '');
+}
+
+function getFileCompare(filePath, baseId = '', prefsInput = null) {
+  const prefs = prefsInput || loadPrefs();
+  const resolved = path.resolve(filePath);
+  const stat = fs.statSync(resolved);
+  if (!stat.isFile()) {
+    throw new Error(`Указанный путь не является файлом: ${resolved}`);
+  }
+  if (stat.size > 400 * 1024) {
+    throw new Error('Файл слишком большой для сравнения (лимит 400 КБ)');
+  }
+  const content = readTextWithoutBom(resolved);
+  const key = resolved.toLowerCase();
+  const baseInfo = resolveBaseFile(resolved, prefs);
+
+  let effectiveBaseId = baseId || '';
+  let baseContent = null;
+  let baseLabel = '';
+  let basePath = '';
+
+  if (effectiveBaseId === 'git:HEAD') {
+    baseContent = readGitHeadContent(resolved);
+    baseLabel = 'Git HEAD';
+    basePath = 'Git HEAD';
+  } else if (effectiveBaseId === 'session') {
+    if (sessionSnapshots.has(key)) {
+      baseContent = sessionSnapshots.get(key);
+      baseLabel = 'Начало сессии';
+      basePath = 'Начало сессии';
+    }
+  } else if (effectiveBaseId) {
+    const matched = baseInfo.bases.find((b) => b.id === effectiveBaseId || b.path === effectiveBaseId);
+    const targetPath = matched ? matched.path : effectiveBaseId.replace(/^base:/, '');
+    if (targetPath && fs.existsSync(targetPath) && fs.statSync(targetPath).isFile()) {
+      baseContent = readTextWithoutBom(targetPath);
+      baseLabel = matched ? matched.label : formatBaseLabel(targetPath);
+      basePath = targetPath;
+      effectiveBaseId = `base:${path.resolve(targetPath)}`;
+    }
+  }
+
+  // Если явный baseId не задан или не сработал - берем приоритетный доступный эталон
+  if (baseContent === null) {
+    const gitText = computeGitDiff(resolved) ? readGitHeadContent(resolved) : null;
+    if (gitText !== null) {
+      baseContent = gitText;
+      baseLabel = 'Git HEAD';
+      basePath = 'Git HEAD';
+      effectiveBaseId = 'git:HEAD';
+    } else if (baseInfo.bases.length > 0) {
+      const b = baseInfo.bases[0];
+      baseContent = readTextWithoutBom(b.path);
+      baseLabel = b.label;
+      basePath = b.path;
+      effectiveBaseId = b.id;
+    } else if (sessionSnapshots.has(key)) {
+      baseContent = sessionSnapshots.get(key);
+      baseLabel = 'Начало сессии';
+      basePath = 'Начало сессии';
+      effectiveBaseId = 'session';
+    }
+  }
+
+  if (baseContent === null) {
+    throw new Error('Для этого модуля не найден эталон для сравнения');
+  }
+
+  const hunks = computeAlignedHunks(baseContent, content);
+  return {
+    filePath: resolved,
+    baseId: effectiveBaseId,
+    baseLabel,
+    basePath,
+    baseContent,
+    hunks,
+  };
+}
+
+function readBslFile(filePath, prefsInput = null, preferredBaseId = '') {
+  const prefs = prefsInput || loadPrefs();
   const resolved = path.resolve(filePath);
   const stat = fs.statSync(resolved);
   if (!stat.isFile()) {
@@ -606,15 +1193,12 @@ function readBslFile(filePath) {
   if (stat.size > 5 * 1024 * 1024) {
     throw new Error(`Файл слишком большой (${Math.round(stat.size / 1024)} КБ, лимит 5 МБ)`);
   }
-  let content = fs.readFileSync(resolved, 'utf8');
-  if (content.charCodeAt(0) === 0xfeff) {
-    content = content.slice(1);
-  }
+  const content = readTextWithoutBom(resolved);
   const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
   const desc = describe1CModule(resolved);
   const diff = stat.size <= 400 * 1024
-    ? getFileDiff(resolved, content)
-    : { source: 'none', added: [], modified: [], deletedAfter: [] };
+    ? getFileDiff(resolved, content, prefs, preferredBaseId)
+    : { source: 'none', added: [], modified: [], deletedAfter: [], availableBases: [], activeBaseId: '', hasBase: false };
   return {
     filePath: resolved,
     fileName: path.basename(resolved),
@@ -825,7 +1409,7 @@ function resolveInitialTarget(inputPath, prefs, rootDir) {
 }
 
 const server = new Server(
-  { name: 'bsl-viewer', version: '1.1.0' },
+  { name: 'bsl-viewer', version: '1.2.0' },
   { capabilities: { tools: {}, resources: {} } }
 );
 
@@ -879,9 +1463,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'string',
             description: 'Необязательный путь к корневой папке задачи/проекта для отображения во вкладке Модули',
           },
+          baseDirs: {
+            type: 'array',
+            description: 'Эталонные каталоги для подсветки изменений (diff) в порядке приоритета (например, папка базовой задачи и/или выгрузка src/cf)',
+            items: { type: 'string' },
+          },
+          baseDir: {
+            type: 'string',
+            description: 'Один эталонный каталог для подсветки изменений (сокращение для baseDirs)',
+          },
           files: {
             type: 'array',
-            description: 'Список путей к измененным/релевантным .bsl/.os файлам (достаточно строк-путей - сервер сам определяет русские имена объектов и модулей Конфигуратора и подсвечивает их меткой изм.)',
+            description: 'Список путей к измененным/релевантным .bsl/.os файлам (достаточно строк-путей; при необходимости можно передать {path, label, line, basePath})',
             items: {
               anyOf: [
                 { type: 'string' },
@@ -891,6 +1484,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                     path: { type: 'string' },
                     label: { type: 'string' },
                     line: { type: 'number' },
+                    basePath: { type: 'string' },
                   },
                   required: ['path'],
                 },
@@ -933,6 +1527,22 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         type: 'object',
         properties: {
           filePath: { type: 'string' },
+          baseId: { type: 'string' },
+        },
+        required: ['filePath'],
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    {
+      name: 'get_file_compare',
+      description: 'Возвращает исходную версию модуля и выровненные блоки diff для режима Было/Стало (внутренний инструмент UI)',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          filePath: { type: 'string' },
+          baseId: { type: 'string' },
         },
         required: ['filePath'],
       },
@@ -977,7 +1587,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           theme: { type: 'string' },
           highlightQueries: { type: 'boolean' },
+          fontFamily: { type: 'string' },
           fontSize: { type: 'number' },
+          lineHeight: { type: 'number' },
+          foldCommentsOnOpen: { type: 'boolean' },
+          showDiff: { type: 'boolean' },
+          diffBaseDir: { type: 'string' },
+          compareLayout: { type: 'string' },
           wordWrap: { type: 'boolean' },
           bslOnly: { type: 'boolean' },
           sidebarWidth: { type: 'number' },
@@ -997,6 +1613,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   try {
     if (name === 'open_bsl_viewer') {
+      syncDiffBasesFromDisk();
+      let diffBasesChanged = false;
       const prefs = loadPrefs();
       const highlightedFiles = [];
       if (Array.isArray(args.files)) {
@@ -1011,6 +1629,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             typeof item === 'object' && item?.label
               ? item.label
               : desc.displayTitle;
+          if (typeof item === 'object' && typeof item?.basePath === 'string' && item.basePath.trim()) {
+            fileBasePathMap.set(resolved.toLowerCase(), path.resolve(item.basePath.trim()));
+            diffBasesChanged = true;
+          }
           highlightedFiles.push({
             path: resolved,
             name: path.basename(resolved),
@@ -1060,6 +1682,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ) || target.dirPath;
       }
 
+      // Сохраняем переданные базовые каталоги для дальнейшего сравнения при переключении модулей в UI
+      const rawBaseDirs = [];
+      if (Array.isArray(args.baseDirs)) {
+        for (const bd of args.baseDirs) {
+          if (typeof bd === 'string' && bd.trim()) rawBaseDirs.push(path.resolve(bd.trim()));
+        }
+      }
+      if (typeof args.baseDir === 'string' && args.baseDir.trim()) {
+        rawBaseDirs.push(path.resolve(args.baseDir.trim()));
+      }
+      if (rawBaseDirs.length > 0 && effectiveDir) {
+        dirBaseDirsMap.set(path.resolve(effectiveDir).toLowerCase(), rawBaseDirs);
+        diffBasesChanged = true;
+      }
+      if (diffBasesChanged) {
+        saveDiffBasesToDisk();
+      }
+
       const dirListing = listDirectory(effectiveDir, prefs.bslOnly);
       const quickFiles = findBslFiles(effectiveDir, '', 120).files;
 
@@ -1086,7 +1726,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (target.filePath) {
         const stat = fs.statSync(target.filePath);
         if (stat.size <= 350 * 1024) {
-          fileData = readBslFile(target.filePath);
+          fileData = readBslFile(target.filePath, prefs);
         } else {
           deferredLoad = true;
           fileData = {
@@ -1139,11 +1779,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     if (name === 'read_bsl_file') {
-      const fileData = readBslFile(args.filePath);
+      const fileData = readBslFile(args.filePath, loadPrefs(), typeof args.baseId === 'string' ? args.baseId : '');
       savePrefs({ lastFile: fileData.filePath });
       return {
         content: [{ type: 'text', text: `Прочитан файл ${fileData.fileName}` }],
         structuredContent: fileData,
+      };
+    }
+
+    if (name === 'get_file_compare') {
+      const cmp = getFileCompare(args.filePath, typeof args.baseId === 'string' ? args.baseId : '', loadPrefs());
+      return {
+        content: [{ type: 'text', text: `Сравнение с ${cmp.baseLabel}` }],
+        structuredContent: cmp,
       };
     }
 

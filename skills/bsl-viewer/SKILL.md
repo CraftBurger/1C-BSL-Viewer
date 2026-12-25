@@ -5,28 +5,33 @@ description: Открывает .bsl/.os файлы 1С в боковой пан
 
 # 1C BSL Viewer
 
-Инструмент `open_bsl_viewer` MCP-сервера `bsl-viewer_viewer` открывает боковую панель с подсветкой синтаксиса Конфигуратора 1С, деревом модулей, оглавлением по областям и методам, сворачиванием блоков и подсветкой изменений.
+Инструмент `open_bsl_viewer` MCP-сервера `bsl-viewer_viewer` открывает боковую панель с подсветкой синтаксиса Конфигуратора 1С, деревом модулей, оглавлением по областям и методам, сворачиванием блоков и подсветкой изменений (Git / эталонные каталоги `baseDirs` / правки в сессии).
 
 ## Как вызывать (компактный формат)
-- Папка задачи + подсветка измененных модулей (рекомендуемый способ):
+- Папка задачи + подсветка измененных модулей + эталонные каталоги для построчного diff (рекомендуемый способ):
   ```json
   {
-    "title": "PROJ-101",
-    "dir": "C:/Projects/1C/PROJ-100/PROJ-101",
+    "title": "PROJ-102",
+    "dir": "C:/Projects/1C/PROJ-100/PROJ-102",
+    "baseDirs": [
+      "C:/Projects/1C/PROJ-100/PROJ-101/code",
+      "C:/Projects/1C/config-repo/src/cf"
+    ],
     "files": [
-      "C:/Projects/1C/PROJ-100/PROJ-101/code/DataProcessors/ЗагрузкаДанных/Ext/ObjectModule.bsl",
-      "C:/Projects/1C/PROJ-100/PROJ-101/code/DataProcessors/ЗагрузкаДанных/Ext/ManagerModule.bsl"
+      "C:/Projects/1C/PROJ-100/PROJ-102/code/DataProcessors/ЗагрузкаДанных/Ext/ObjectModule.bsl",
+      "C:/Projects/1C/PROJ-100/PROJ-102/code/DataProcessors/ЗагрузкаДанных/Ext/ManagerModule.bsl"
     ],
     "line": 45
   }
   ```
+- Если у файла нестандартный путь (например, вставка в `inserts/`), можно передать `{ "path": "...", "basePath": "C:/Projects/1C/config-repo/src/cf/CommonModules/.../Ext/Module.bsl" }`.
 - Только папка задачи (без подсветки `изм.`):
   ```json
-  { "title": "PROJ-101", "path": "C:/Projects/1C/PROJ-100/PROJ-101" }
+  { "title": "PROJ-102", "path": "C:/Projects/1C/PROJ-100/PROJ-102" }
   ```
 - Один конкретный файл на нужной строке:
   ```json
-  { "path": "C:/Projects/1C/PROJ-100/PROJ-101/code/DataProcessors/ЗагрузкаДанных/Ext/ObjectModule.bsl", "line": 120 }
+  { "path": "C:/Projects/1C/PROJ-100/PROJ-102/code/DataProcessors/ЗагрузкаДанных/Ext/ObjectModule.bsl", "line": 120 }
   ```
 
-Сервер сам определяет полные русские имена объектов метаданных и модулей Конфигуратора (`Обработка.<Имя> - Модуль объекта`, `ОбщийМодуль.<Имя>` и т. д.) по пути, поэтому передавать `label` вручную не нужно (допускается только для файлов вставок с произвольными именами).
+Сервер сам определяет полные русские имена объектов метаданных и модулей Конфигуратора (`Обработка.<Имя> - Модуль объекта`, `ОбщийМодуль.<Имя>` и т. д.) по пути, поэтому передавать `label` вручную не нужно.

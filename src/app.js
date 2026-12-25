@@ -24,6 +24,8 @@ const state = {
     bslOnly: true,
     sidebarWidth: 260,
     showDiff: true,
+    diffBaseDir: 'auto',
+    compareLayout: 'inline',
   },
   folders: [],
   selectedFolder: '',
@@ -45,6 +47,17 @@ const state = {
   searchQuery: '',
   searchMatches: [],
   searchIndex: -1,
+  diffHunks: [],
+  diffHunkIndex: -1,
+  compareMode: 'off',
+  compareData: null,
+  compareHunkRows: [],
+  compareHunkIndex: -1,
+  compareOnlyChanges: true,
+  origFoldMap: new Map(),
+  origFoldedLines: new Set(),
+  origActiveLine: null,
+  selectedBaseId: '',
   canUpdateContext: false,
 };
 
@@ -67,6 +80,7 @@ const el = {
   fontFamilySelect: document.getElementById('fontFamilySelect'),
   fontSizeVal: document.getElementById('fontSizeVal'),
   lineHeightSelect: document.getElementById('lineHeightSelect'),
+  diffBaseDirSelect: document.getElementById('diffBaseDirSelect'),
   chkFoldComments: document.getElementById('chkFoldComments'),
   btnResetSettings: document.getElementById('btnResetSettings'),
   btnUpDir: document.getElementById('btnUpDir'),
@@ -80,6 +94,15 @@ const el = {
   sideList: document.getElementById('sideList'),
   fileTitle: document.getElementById('fileTitle'),
   fileMeta: document.getElementById('fileMeta'),
+  diffBaseSelect: document.getElementById('diffBaseSelect'),
+  diffSourceBadge: document.getElementById('diffSourceBadge'),
+  diffNav: document.getElementById('diffNav'),
+  btnDiffPrev: document.getElementById('btnDiffPrev'),
+  btnDiffNext: document.getElementById('btnDiffNext'),
+  btnCompare: document.getElementById('btnCompare'),
+  compareSeg: document.getElementById('compareSeg'),
+  compareSegBtns: Array.from(document.querySelectorAll('.compare-seg-btn')),
+  btnCompareOnlyChanges: document.getElementById('btnCompareOnlyChanges'),
   searchBar: document.getElementById('searchBar'),
   searchInput: document.getElementById('searchInput'),
   btnSearchPrev: document.getElementById('btnSearchPrev'),
@@ -95,11 +118,12 @@ const el = {
   emptyState: document.getElementById('emptyState'),
   codeTable: document.getElementById('codeTable'),
   codeBody: document.getElementById('codeBody'),
+  compareView: document.getElementById('compareView'),
   statusLeft: document.getElementById('statusLeft'),
   statusRight: document.getElementById('statusRight'),
 };
 
-const app = new App({ name: '1C BSL Viewer', version: '1.1.0' }, {});
+const app = new App({ name: '1C BSL Viewer', version: '1.2.0' }, {});
 
 function setStatus(msg) {
   el.statusLeft.textContent = msg;
@@ -124,6 +148,12 @@ function applyPrefsToDom() {
   if (el.fontFamilySelect) el.fontFamilySelect.value = fontKey;
   if (el.fontSizeVal) el.fontSizeVal.textContent = `${fontSize} px`;
   if (el.lineHeightSelect) el.lineHeightSelect.value = String(lineHeight);
+  if (el.diffBaseDirSelect) {
+    const curVal = state.prefs.diffBaseDir || 'auto';
+    if (Array.from(el.diffBaseDirSelect.options).some((o) => o.value === curVal)) {
+      el.diffBaseDirSelect.value = curVal;
+    }
+  }
   if (el.chkFoldComments) el.chkFoldComments.checked = state.prefs.foldCommentsOnOpen !== false;
   if (typeof state.prefs.sidebarWidth === 'number' && state.prefs.sidebarWidth >= 160) {
     el.sidebar.style.width = `${state.prefs.sidebarWidth}px`;
@@ -168,6 +198,49 @@ function renderFolderSelect() {
       og.appendChild(opt);
     }
     el.folderSelect.appendChild(og);
+  }
+  renderDiffBaseSelect();
+}
+
+function renderDiffBaseSelect() {
+  if (!el.diffBaseDirSelect) return;
+  const curVal = state.prefs.diffBaseDir || 'auto';
+  el.diffBaseDirSelect.innerHTML = '';
+
+  const optAuto = document.createElement('option');
+  optAuto.value = 'auto';
+  optAuto.textContent = 'Авто (из чата / конфигурация)';
+  el.diffBaseDirSelect.appendChild(optAuto);
+
+  const folders = state.folders || [];
+  const groupDefs = [
+    { key: 'config', label: 'Конфигурация' },
+    { key: 'epics', label: 'Эпики и задачи' },
+  ];
+  for (const gd of groupDefs) {
+    const items = folders.filter((f) => f.group === gd.key && (gd.key !== 'config' || f.level === 0));
+    if (items.length === 0) continue;
+    const og = document.createElement('optgroup');
+    og.label = gd.label;
+    for (const item of items) {
+      const opt = document.createElement('option');
+      opt.value = item.path;
+      opt.textContent = item.level > 0 ? `\u00A0\u00A0|- ${item.label}` : item.label;
+      opt.title = item.path;
+      og.appendChild(opt);
+    }
+    el.diffBaseDirSelect.appendChild(og);
+  }
+
+  const optNone = document.createElement('option');
+  optNone.value = 'none';
+  optNone.textContent = 'Отключено (только Git / сессия)';
+  el.diffBaseDirSelect.appendChild(optNone);
+
+  if (Array.from(el.diffBaseDirSelect.options).some((o) => o.value === curVal)) {
+    el.diffBaseDirSelect.value = curVal;
+  } else {
+    el.diffBaseDirSelect.value = 'auto';
   }
 }
 
@@ -346,20 +419,124 @@ function renderCode() {
     }
   }
 
+  state.compareMode = 'off';
+  state.compareData = null;
+  state.compareHunkRows = [];
+  state.compareHunkIndex = -1;
+  state.origFoldMap = new Map();
+  state.origFoldedLines = new Set();
+  state.origActiveLine = null;
+  if (el.compareView) {
+    el.compareView.classList.add('hidden');
+    el.compareView.innerHTML = '';
+  }
+  if (el.compareSeg) el.compareSeg.classList.add('hidden');
+  if (el.btnCompareOnlyChanges) el.btnCompareOnlyChanges.classList.add('hidden');
+  if (el.btnCompare) el.btnCompare.classList.remove('active');
+
   const diff = f.diff || { source: 'none', added: [], modified: [], deletedAfter: [] };
+  const availableBases = Array.isArray(diff.availableBases) ? diff.availableBases : [];
+  const activeBaseId = diff.activeBaseId || (availableBases[0]?.id || '');
+  state.selectedBaseId = activeBaseId;
+  const hasBase = Boolean(diff.hasBase || availableBases.length > 0);
+  const showBaseSelect = availableBases.length > 1;
+
+  if (el.btnCompareOnlyChanges) {
+  el.btnCompareOnlyChanges.addEventListener('click', () => {
+    setCompareContextCollapsed(!state.compareOnlyChanges);
+  });
+}
+
+if (el.diffBaseSelect) {
+    el.diffBaseSelect.innerHTML = '';
+    if (showBaseSelect) {
+      for (const b of availableBases) {
+        const opt = document.createElement('option');
+        opt.value = b.id;
+        opt.textContent = `vs ${b.label}`;
+        opt.title = b.path || b.label;
+        if (b.id === activeBaseId) opt.selected = true;
+        el.diffBaseSelect.appendChild(opt);
+      }
+      el.diffBaseSelect.classList.remove('hidden');
+    } else {
+      el.diffBaseSelect.classList.add('hidden');
+    }
+  }
+  if (el.btnCompare) {
+    el.btnCompare.classList.toggle('hidden', !hasBase);
+  }
+
   const diffAddSet = new Set(diff.added || []);
   const diffModSet = new Set(diff.modified || []);
   const diffDelSet = new Set(diff.deletedAfter || []);
   const diffTotal = diffAddSet.size + diffModSet.size + diffDelSet.size;
+  // Собираем начала блоков изменений для быстрого перехода кнопками вверх/вниз
+  const changedLines = Array.from(new Set([...diffAddSet, ...diffModSet, ...diffDelSet])).sort((a, b) => a - b);
+  state.diffHunks = [];
+  for (let i = 0; i < changedLines.length; i++) {
+    if (i === 0 || changedLines[i] > changedLines[i - 1] + 1) {
+      state.diffHunks.push(changedLines[i]);
+    }
+  }
+  state.diffHunkIndex = -1;
+  if (el.diffNav) {
+    el.diffNav.classList.toggle('hidden', state.diffHunks.length === 0);
+  }
   if (el.btnDiff) {
     el.btnDiff.textContent = diffTotal > 0 ? `Подсветка изменений (${diffTotal})` : 'Подсветка изменений';
-    const srcLabel =
-      diff.source === 'git'
-        ? 'Git diff относительно HEAD'
-        : diff.source === 'session'
-          ? 'Изменения за текущую сессию'
-          : 'Изменений не обнаружено';
+    let srcLabel = 'Изменений не обнаружено';
+    if (diff.source === 'git') {
+      srcLabel = 'Git diff относительно HEAD';
+    } else if (diff.source === 'base') {
+      srcLabel = diff.unchanged
+        ? `Без отличий от эталона: ${diff.basePath || diff.baseLabel || ''}`
+        : `Сравнение с эталоном: ${diff.basePath || diff.baseLabel || ''}`;
+    } else if (diff.source === 'new') {
+      srcLabel = 'Новый модуль (отсутствует в базовом каталоге)';
+    } else if (diff.source === 'new_session') {
+      srcLabel = 'Новый модуль (показаны правки за текущую сессию)';
+    } else if (diff.source === 'session') {
+      srcLabel = 'Изменения за текущую сессию';
+    }
     el.btnDiff.title = `Подсветка измененных строк: ${srcLabel}`;
+  }
+  if (el.diffSourceBadge) {
+    el.diffSourceBadge.classList.remove('hidden', 'diff-source-new', 'diff-source-unchanged');
+    if (diff.source === 'git' && diffTotal > 0) {
+      el.diffSourceBadge.textContent = showBaseSelect
+        ? `+${diffAddSet.size} ~${diffModSet.size}`
+        : `Git: +${diffAddSet.size} ~${diffModSet.size}`;
+      el.diffSourceBadge.title = 'Сравнение с Git HEAD';
+    } else if (diff.source === 'base') {
+      if (diff.unchanged || diffTotal === 0) {
+        el.diffSourceBadge.classList.add('diff-source-unchanged');
+        el.diffSourceBadge.textContent = showBaseSelect ? 'без отличий' : `= ${diff.baseLabel || 'эталон'}`;
+        el.diffSourceBadge.title = `Без отличий от ${diff.basePath || diff.baseLabel}`;
+      } else {
+        el.diffSourceBadge.textContent = showBaseSelect
+          ? `+${diffAddSet.size} ~${diffModSet.size}`
+          : `vs ${diff.baseLabel || 'эталон'} (+${diffAddSet.size} ~${diffModSet.size})`;
+        el.diffSourceBadge.title = `Сравнение с ${diff.basePath || diff.baseLabel}`;
+      }
+    } else if (diff.source === 'new') {
+      el.diffSourceBadge.classList.add('diff-source-new');
+      el.diffSourceBadge.textContent = 'Новый модуль';
+      el.diffSourceBadge.title = 'Модуль отсутствует в базовом каталоге (новая разработка)';
+    } else if (diff.source === 'new_session' && diffTotal > 0) {
+      el.diffSourceBadge.classList.add('diff-source-new');
+      el.diffSourceBadge.textContent = showBaseSelect
+        ? `+${diffAddSet.size} ~${diffModSet.size}`
+        : `Новый модуль (сессия: +${diffAddSet.size} ~${diffModSet.size})`;
+      el.diffSourceBadge.title = 'Модуль отсутствует в базовом каталоге; полосками показаны правки за текущую сессию';
+    } else if (diff.source === 'session' && diffTotal > 0) {
+      el.diffSourceBadge.textContent = showBaseSelect
+        ? `+${diffAddSet.size} ~${diffModSet.size}`
+        : `Сессия: +${diffAddSet.size} ~${diffModSet.size}`;
+      el.diffSourceBadge.title = 'Изменения с момента первого открытия файла в сессии';
+    } else {
+      el.diffSourceBadge.classList.add('hidden');
+    }
   }
 
   const frag = document.createDocumentFragment();
@@ -637,6 +814,10 @@ function toggleFold(startLine) {
 }
 
 function collapseCurrent() {
+  if (state.compareMode === 'orig') {
+    collapseOrigCurrent();
+    return;
+  }
   if (!state.file || state.foldMap.size === 0) return;
   const anchor = getCurrentAnchorLine();
   const stack = getEnclosingFoldables(anchor);
@@ -647,6 +828,10 @@ function collapseCurrent() {
 }
 
 function expandCurrent() {
+  if (state.compareMode === 'orig') {
+    expandOrigCurrent();
+    return;
+  }
   if (!state.file || state.foldMap.size === 0) return;
   const anchor = getCurrentAnchorLine();
   const stack = getEnclosingFoldables(anchor);
@@ -657,6 +842,14 @@ function expandCurrent() {
 }
 
 function collapseAll() {
+  if (state.compareMode === 'orig') {
+    collapseOrigAll();
+    return;
+  }
+  if (state.compareMode === 'inline' || state.compareMode === 'side') {
+    setCompareContextCollapsed(true);
+    return;
+  }
   if (!state.file || state.foldMap.size === 0) return;
   for (const startLine of state.foldMap.keys()) {
     state.foldedLines.add(startLine);
@@ -674,6 +867,14 @@ function collapseAll() {
 }
 
 function expandAll() {
+  if (state.compareMode === 'orig') {
+    expandOrigAll();
+    return;
+  }
+  if (state.compareMode === 'inline' || state.compareMode === 'side') {
+    setCompareContextCollapsed(false);
+    return;
+  }
   if (!state.file) return;
   state.foldedLines.clear();
   applyFolds();
@@ -904,12 +1105,14 @@ function jumpSearch(delta) {
   applyCurrentSearchHighlight(true);
 }
 
-async function openFile(filePath, targetLine = null) {
+async function openFile(filePath, targetLine = null, baseId = '', restoreCompareMode = 'off') {
   setStatus(`Чтение ${filePath}...`);
   try {
+    const args = { filePath };
+    if (baseId) args.baseId = baseId;
     const res = await app.callServerTool({
       name: 'read_bsl_file',
-      arguments: { filePath },
+      arguments: args,
     });
     if (res.isError) {
       setStatus(res.content?.[0]?.text || 'Ошибка чтения файла');
@@ -918,11 +1121,469 @@ async function openFile(filePath, targetLine = null) {
     state.file = res.structuredContent;
     state.activeLine = targetLine;
     renderCode();
-    if (targetLine) scrollToLine(targetLine);
-    setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}`);
+    if (restoreCompareMode && restoreCompareMode !== 'off' && state.file?.diff?.hasBase) {
+      await enterCompareMode(restoreCompareMode);
+    } else {
+      if (targetLine) scrollToLine(targetLine);
+      setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}`);
+    }
   } catch (err) {
     setStatus(`Ошибка: ${err.message}`);
   }
+}
+
+function exitCompareMode() {
+  state.compareMode = 'off';
+  state.compareHunkRows = [];
+  state.compareHunkIndex = -1;
+  state.origFoldMap = new Map();
+  state.origFoldedLines = new Set();
+  state.origActiveLine = null;
+  if (el.compareView) el.compareView.classList.add('hidden');
+  if (el.compareSeg) el.compareSeg.classList.add('hidden');
+  if (el.btnCompareOnlyChanges) el.btnCompareOnlyChanges.classList.add('hidden');
+  if (el.btnCompare) el.btnCompare.classList.remove('active');
+  if (el.codeTable && state.file) el.codeTable.style.display = 'table';
+  if (el.diffNav) el.diffNav.classList.toggle('hidden', state.diffHunks.length === 0);
+  if (state.file) {
+    setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}`);
+  }
+}
+
+function setOrigActiveLine(lineNum) {
+  const prev = el.compareView.querySelector('.orig-row.active-line');
+  if (prev) prev.classList.remove('active-line');
+  state.origActiveLine = lineNum;
+  const row = el.compareView.querySelector(`.orig-row[data-orig-line="${lineNum}"]`);
+  if (row) row.classList.add('active-line');
+}
+
+function applyOrigFolds() {
+  const rows = el.compareView.querySelectorAll('.orig-row');
+  const total = rows.length;
+  if (total === 0) return;
+
+  const hiddenMask = new Uint8Array(total + 1);
+  for (const startLine of state.origFoldedLines) {
+    const item = state.origFoldMap.get(startLine);
+    if (!item) continue;
+    const end = Math.min(item.endLine, total);
+    for (let ln = item.line + 1; ln <= end; ln++) {
+      hiddenMask[ln] = 1;
+    }
+  }
+
+  for (let i = 0; i < total; i++) {
+    const row = rows[i];
+    const ln = i + 1;
+    row.classList.toggle('folded-hidden', hiddenMask[ln] === 1);
+    if (state.origFoldMap.has(ln)) {
+      const isFolded = state.origFoldedLines.has(ln);
+      row.classList.toggle('is-folded', isFolded);
+      const btn = row.querySelector('.fold-btn');
+      if (btn) {
+        btn.textContent = isFolded ? '+' : '-';
+        btn.classList.toggle('collapsed', isFolded);
+        btn.title = isFolded ? 'Развернуть (Ctrl+Num+)' : 'Свернуть (Ctrl+Num-)';
+      }
+    }
+  }
+}
+
+function toggleOrigFold(startLine) {
+  if (!state.origFoldMap.has(startLine)) return;
+  if (state.origFoldedLines.has(startLine)) state.origFoldedLines.delete(startLine);
+  else state.origFoldedLines.add(startLine);
+  applyOrigFolds();
+  setOrigActiveLine(startLine);
+}
+
+function getOrigEnclosingFoldables(lineNum) {
+  const res = [];
+  for (const it of state.origFoldMap.values()) {
+    if (it.endLine > it.line && it.line <= lineNum && lineNum <= it.endLine) {
+      res.push(it);
+    }
+  }
+  res.sort((a, b) => a.endLine - a.line - (b.endLine - b.line));
+  return res;
+}
+
+function collapseOrigCurrent() {
+  if (state.origFoldMap.size === 0) return;
+  const anchor = state.origActiveLine || 1;
+  const target = getOrigEnclosingFoldables(anchor).find((it) => !state.origFoldedLines.has(it.line));
+  if (target) {
+    state.origFoldedLines.add(target.line);
+    applyOrigFolds();
+    setOrigActiveLine(target.line);
+  }
+}
+
+function expandOrigCurrent() {
+  if (state.origFoldMap.size === 0) return;
+  const anchor = state.origActiveLine || 1;
+  const target = getOrigEnclosingFoldables(anchor).find((it) => state.origFoldedLines.has(it.line));
+  if (target) {
+    state.origFoldedLines.delete(target.line);
+    applyOrigFolds();
+    setOrigActiveLine(target.line);
+  }
+}
+
+function collapseOrigAll() {
+  for (const ln of state.origFoldMap.keys()) state.origFoldedLines.add(ln);
+  applyOrigFolds();
+  setStatus('Свернуты все области, методы и комментарии (исходник)');
+}
+
+function expandOrigAll() {
+  state.origFoldedLines.clear();
+  applyOrigFolds();
+  setStatus('Развернуты все области, методы и комментарии (исходник)');
+}
+
+function setCompareContextCollapsed(collapsed) {
+  state.compareOnlyChanges = Boolean(collapsed);
+  if (el.btnCompareOnlyChanges) {
+    el.btnCompareOnlyChanges.classList.toggle('active', state.compareOnlyChanges);
+  }
+  const expanders = el.compareView.querySelectorAll('.cmp-ctx-expander');
+  for (const exp of expanders) {
+    exp.classList.toggle('cmp-hidden', !state.compareOnlyChanges);
+  }
+  const ctxRows = el.compareView.querySelectorAll('[data-ctx-group]');
+  for (const r of ctxRows) {
+    r.classList.toggle('cmp-hidden', state.compareOnlyChanges);
+  }
+  setStatus(
+    state.compareOnlyChanges
+      ? 'Свернуты неизмененные участки (оставлен контекст 4 строки)'
+      : 'Развернуты все неизмененные строки'
+  );
+}
+
+function renderCompareView(scrollToFirstHunk = false) {
+  if (!state.file || !state.compareData || state.compareMode === 'off') return;
+  const mode = state.compareMode;
+  const cmp = state.compareData;
+  const hlOpts = { highlightQueries: state.prefs.highlightQueries };
+  const oldText = cmp.baseContent || '';
+  const oldHtml = highlightBslLines(oldText, hlOpts).htmlLines;
+  const newHtml = highlightBslLines(state.file.content || '', hlOpts).htmlLines;
+
+  el.compareView.classList.toggle('compare-side', mode === 'side');
+  el.compareView.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  const hunkRows = [];
+  let ctxGroupCounter = 0;
+
+  const mkCell = (cls, text, isHtml = false) => {
+    const div = document.createElement('div');
+    div.className = cls;
+    if (isHtml) div.innerHTML = text || ' ';
+    else div.textContent = text;
+    return div;
+  };
+
+  const makeExpanderRow = (groupId, hiddenCount, startLine, endLine) => {
+    const div = document.createElement('div');
+    div.className = 'cmp-ctx-expander' + (state.compareOnlyChanges ? '' : ' cmp-hidden');
+    div.dataset.ctxExpander = String(groupId);
+    div.textContent = `... Показать ${hiddenCount} неизмененных строк (стр. ${startLine}..${endLine})`;
+    div.addEventListener('click', () => {
+      div.classList.add('cmp-hidden');
+      const hiddenRows = el.compareView.querySelectorAll(`[data-ctx-group="${groupId}"]`);
+      for (const hr of hiddenRows) hr.classList.remove('cmp-hidden');
+    });
+    return div;
+  };
+
+  const hunks = cmp.hunks || [];
+  const hasChanges = hunks.some((h) => h[0] !== 'eq');
+  const CTX_LINES = 4;
+  const MIN_COLLAPSE = 6;
+
+  if (mode === 'orig') {
+    const origOutline = extractOutline(oldText);
+    const origComments = extractCommentFolds(oldText);
+    state.origFoldMap = new Map();
+    state.origFoldedLines = new Set();
+    state.origActiveLine = null;
+    for (const it of origOutline) {
+      if (it.endLine > it.line && !state.origFoldMap.has(it.line)) {
+        state.origFoldMap.set(it.line, it);
+      }
+    }
+    const foldCommentsOnOpen = state.prefs.foldCommentsOnOpen !== false;
+    for (const cf of origComments) {
+      if (cf.endLine > cf.line && !state.origFoldMap.has(cf.line)) {
+        state.origFoldMap.set(cf.line, cf);
+        if (foldCommentsOnOpen) state.origFoldedLines.add(cf.line);
+      }
+    }
+
+    const head = document.createElement('div');
+    head.className = 'cmp-head';
+    head.textContent = `Было (исходник: ${cmp.baseLabel || cmp.basePath}) - ${oldHtml.length} стр.`;
+    frag.appendChild(head);
+
+    for (let i = 0; i < oldHtml.length; i++) {
+      const ln = i + 1;
+      const foldItem = state.origFoldMap.get(ln) || null;
+      const row = document.createElement('div');
+      row.className = 'cmp-row cmp-row-orig orig-row';
+      row.dataset.origLine = String(ln);
+
+      const cellNum = mkCell('cmp-num', String(ln));
+      cellNum.addEventListener('click', () => setOrigActiveLine(ln));
+
+      const cellFold = document.createElement('div');
+      cellFold.className = 'line-fold';
+      if (foldItem) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'fold-btn';
+        btn.textContent = '-';
+        btn.title = 'Свернуть (Ctrl+Num-)';
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          toggleOrigFold(ln);
+        });
+        cellFold.appendChild(btn);
+      }
+
+      const cellCode = mkCell('cmp-code', oldHtml[i], true);
+      if (foldItem) {
+        const hiddenCount = foldItem.endLine - foldItem.line;
+        const badge = document.createElement('span');
+        badge.className = 'fold-ellipsis';
+        badge.textContent = `... (${hiddenCount} стр.)`;
+        badge.title = 'Развернуть (Ctrl+Num+)';
+        badge.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (state.origFoldedLines.has(ln)) toggleOrigFold(ln);
+        });
+        cellCode.appendChild(badge);
+      }
+      cellCode.addEventListener('click', () => setOrigActiveLine(ln));
+
+      row.appendChild(cellNum);
+      row.appendChild(cellFold);
+      row.appendChild(cellCode);
+      frag.appendChild(row);
+    }
+  } else if (mode === 'inline') {
+    const head = document.createElement('div');
+    head.className = 'cmp-head';
+    head.textContent = `Сравнение (встроенно): ${cmp.baseLabel || 'эталон'} -> текущая версия`;
+    frag.appendChild(head);
+
+    const makeInlineEqRow = (oLn, nLn, ctxGroup = 0) => {
+      const row = document.createElement('div');
+      row.className = 'cmp-row cmp-row-inline';
+      if (ctxGroup) {
+        row.dataset.ctxGroup = String(ctxGroup);
+        if (state.compareOnlyChanges) row.classList.add('cmp-hidden');
+      }
+      row.appendChild(mkCell('cmp-num', String(oLn)));
+      row.appendChild(mkCell('cmp-num', String(nLn)));
+      row.appendChild(mkCell('cmp-sign', ''));
+      row.appendChild(mkCell('cmp-code', newHtml[nLn - 1], true));
+      return row;
+    };
+
+    for (let hIdx = 0; hIdx < hunks.length; hIdx++) {
+      const [type, oStart, oCnt, nStart, nCnt] = hunks[hIdx];
+      if (type === 'eq') {
+        const keepTop = !hasChanges || hIdx === 0 ? 0 : CTX_LINES;
+        const keepBot = !hasChanges || hIdx === hunks.length - 1 ? 0 : CTX_LINES;
+        const midCnt = hasChanges ? nCnt - keepTop - keepBot : 0;
+        if (midCnt >= MIN_COLLAPSE) {
+          for (let k = 0; k < keepTop; k++) {
+            frag.appendChild(makeInlineEqRow(oStart + k, nStart + k));
+          }
+          const grp = ++ctxGroupCounter;
+          frag.appendChild(
+            makeExpanderRow(grp, midCnt, nStart + keepTop, nStart + keepTop + midCnt - 1)
+          );
+          for (let k = keepTop; k < keepTop + midCnt; k++) {
+            frag.appendChild(makeInlineEqRow(oStart + k, nStart + k, grp));
+          }
+          for (let k = nCnt - keepBot; k < nCnt; k++) {
+            frag.appendChild(makeInlineEqRow(oStart + k, nStart + k));
+          }
+        } else {
+          for (let k = 0; k < nCnt; k++) {
+            frag.appendChild(makeInlineEqRow(oStart + k, nStart + k));
+          }
+        }
+      } else {
+        let firstRow = null;
+        for (let k = 0; k < oCnt; k++) {
+          const row = document.createElement('div');
+          row.className = 'cmp-row cmp-row-inline cmp-del';
+          row.appendChild(mkCell('cmp-num', String(oStart + k)));
+          row.appendChild(mkCell('cmp-num', ''));
+          row.appendChild(mkCell('cmp-sign', '-'));
+          row.appendChild(mkCell('cmp-code', oldHtml[oStart + k - 1], true));
+          if (!firstRow) firstRow = row;
+          frag.appendChild(row);
+        }
+        for (let k = 0; k < nCnt; k++) {
+          const row = document.createElement('div');
+          row.className = 'cmp-row cmp-row-inline cmp-ins';
+          row.appendChild(mkCell('cmp-num', ''));
+          row.appendChild(mkCell('cmp-num', String(nStart + k)));
+          row.appendChild(mkCell('cmp-sign', '+'));
+          row.appendChild(mkCell('cmp-code', newHtml[nStart + k - 1], true));
+          if (!firstRow) firstRow = row;
+          frag.appendChild(row);
+        }
+        if (firstRow) hunkRows.push(firstRow);
+      }
+    }
+  } else if (mode === 'side') {
+    const head = document.createElement('div');
+    head.className = 'cmp-head cmp-head-side';
+    const hL = document.createElement('div');
+    hL.textContent = `Было: ${cmp.baseLabel || 'эталон'}`;
+    const hR = document.createElement('div');
+    hR.className = 'cmp-sep';
+    hR.textContent = 'Стало: текущая версия';
+    head.appendChild(hL);
+    head.appendChild(hR);
+    frag.appendChild(head);
+
+    const makeSideEqRow = (oLn, nLn, ctxGroup = 0) => {
+      const row = document.createElement('div');
+      row.className = 'cmp-row cmp-row-side';
+      if (ctxGroup) {
+        row.dataset.ctxGroup = String(ctxGroup);
+        if (state.compareOnlyChanges) row.classList.add('cmp-hidden');
+      }
+      row.appendChild(mkCell('cmp-num', String(oLn)));
+      row.appendChild(mkCell('cmp-code', oldHtml[oLn - 1], true));
+      row.appendChild(mkCell('cmp-num cmp-sep', String(nLn)));
+      row.appendChild(mkCell('cmp-code', newHtml[nLn - 1], true));
+      return row;
+    };
+
+    for (let hIdx = 0; hIdx < hunks.length; hIdx++) {
+      const [type, oStart, oCnt, nStart, nCnt] = hunks[hIdx];
+      if (type === 'eq') {
+        const keepTop = !hasChanges || hIdx === 0 ? 0 : CTX_LINES;
+        const keepBot = !hasChanges || hIdx === hunks.length - 1 ? 0 : CTX_LINES;
+        const midCnt = hasChanges ? nCnt - keepTop - keepBot : 0;
+        if (midCnt >= MIN_COLLAPSE) {
+          for (let k = 0; k < keepTop; k++) {
+            frag.appendChild(makeSideEqRow(oStart + k, nStart + k));
+          }
+          const grp = ++ctxGroupCounter;
+          frag.appendChild(
+            makeExpanderRow(grp, midCnt, nStart + keepTop, nStart + keepTop + midCnt - 1)
+          );
+          for (let k = keepTop; k < keepTop + midCnt; k++) {
+            frag.appendChild(makeSideEqRow(oStart + k, nStart + k, grp));
+          }
+          for (let k = nCnt - keepBot; k < nCnt; k++) {
+            frag.appendChild(makeSideEqRow(oStart + k, nStart + k));
+          }
+        } else {
+          for (let k = 0; k < nCnt; k++) {
+            frag.appendChild(makeSideEqRow(oStart + k, nStart + k));
+          }
+        }
+      } else {
+        const rowsCount = Math.max(oCnt, nCnt);
+        let firstRow = null;
+        for (let k = 0; k < rowsCount; k++) {
+          const row = document.createElement('div');
+          row.className = 'cmp-row cmp-row-side';
+          if (k < oCnt) {
+            row.appendChild(mkCell('cmp-num cmp-del', String(oStart + k)));
+            row.appendChild(mkCell('cmp-code cmp-del', oldHtml[oStart + k - 1], true));
+          } else {
+            row.appendChild(mkCell('cmp-num cmp-empty', ''));
+            row.appendChild(mkCell('cmp-code cmp-empty', ''));
+          }
+          if (k < nCnt) {
+            row.appendChild(mkCell('cmp-num cmp-sep cmp-ins', String(nStart + k)));
+            row.appendChild(mkCell('cmp-code cmp-ins', newHtml[nStart + k - 1], true));
+          } else {
+            row.appendChild(mkCell('cmp-num cmp-sep cmp-empty', ''));
+            row.appendChild(mkCell('cmp-code cmp-empty', ''));
+          }
+          if (!firstRow) firstRow = row;
+          frag.appendChild(row);
+        }
+        if (firstRow) hunkRows.push(firstRow);
+      }
+    }
+  }
+
+  el.compareView.appendChild(frag);
+  if (mode === 'orig') {
+    applyOrigFolds();
+  }
+  state.compareHunkRows = hunkRows;
+  state.compareHunkIndex = -1;
+
+  el.codeTable.style.display = 'none';
+  el.compareView.classList.remove('hidden');
+  if (el.btnCompare) el.btnCompare.classList.add('active');
+  if (el.compareSeg) el.compareSeg.classList.remove('hidden');
+  if (el.btnCompareOnlyChanges) {
+    const showCtxToggle = mode !== 'orig' && ctxGroupCounter > 0;
+    el.btnCompareOnlyChanges.classList.toggle('hidden', !showCtxToggle);
+    el.btnCompareOnlyChanges.classList.toggle('active', state.compareOnlyChanges);
+  }
+  for (const b of el.compareSegBtns) {
+    b.classList.toggle('active', b.dataset.mode === mode);
+  }
+  if (el.diffNav) {
+    el.diffNav.classList.toggle('hidden', mode === 'orig' || hunkRows.length === 0);
+  }
+
+  el.codeScroll.scrollTop = 0;
+  if (scrollToFirstHunk && mode !== 'orig' && hunkRows.length > 0) {
+    jumpDiffHunk(1);
+  } else {
+    const modeTitle = mode === 'side' ? 'рядом' : mode === 'orig' ? 'исходник' : 'встроенно';
+    setStatus(`Сравнение (${modeTitle}) с ${cmp.baseLabel || 'эталоном'}`);
+  }
+}
+
+async function enterCompareMode(modeInput = '') {
+  if (!state.file || !state.file.diff?.hasBase) return;
+  const targetMode = modeInput || state.prefs.compareLayout || 'inline';
+  const baseId = state.selectedBaseId || state.file.diff?.activeBaseId || '';
+
+  if (
+    !state.compareData ||
+    state.compareData.filePath !== state.file.filePath ||
+    state.compareData.baseId !== baseId
+  ) {
+    setStatus('Загрузка исходной версии для сравнения...');
+    try {
+      const res = await app.callServerTool({
+        name: 'get_file_compare',
+        arguments: { filePath: state.file.filePath, baseId },
+      });
+      if (res.isError) {
+        setStatus(res.content?.[0]?.text || 'Не удалось загрузить исходник');
+        return;
+      }
+      state.compareData = res.structuredContent;
+    } catch (err) {
+      setStatus(`Ошибка сравнения: ${err.message}`);
+      return;
+    }
+  }
+
+  const wasOff = state.compareMode === 'off';
+  state.compareMode = targetMode;
+  renderCompareView(wasOff);
 }
 
 async function openDirectory(dirPath) {
@@ -1072,7 +1733,8 @@ document.addEventListener('click', () => {
 
 el.themeSelect.addEventListener('change', () => {
   persistPrefs({ theme: el.themeSelect.value });
-  renderCode();
+  if (state.compareMode !== 'off') renderCompareView(false);
+  else renderCode();
 });
 
 el.fontFamilySelect.addEventListener('change', () => {
@@ -1083,25 +1745,38 @@ el.lineHeightSelect.addEventListener('change', () => {
   persistPrefs({ lineHeight: Number(el.lineHeightSelect.value) || 1.25 });
 });
 
+el.diffBaseDirSelect.addEventListener('change', async () => {
+  await persistPrefs({ diffBaseDir: el.diffBaseDirSelect.value });
+  if (state.file) {
+    await openFile(state.file.filePath, state.activeLine);
+  }
+});
+
 el.chkFoldComments.addEventListener('change', () => {
   persistPrefs({ foldCommentsOnOpen: el.chkFoldComments.checked });
   renderCode();
 });
 
-el.btnResetSettings.addEventListener('click', () => {
-  persistPrefs({
+el.btnResetSettings.addEventListener('click', async () => {
+  await persistPrefs({
     theme: 'configurator',
     fontFamily: 'courier',
     fontSize: 13,
     lineHeight: 1.25,
     foldCommentsOnOpen: true,
+    diffBaseDir: 'auto',
   });
-  renderCode();
+  if (state.file) {
+    await openFile(state.file.filePath, state.activeLine);
+  } else {
+    renderCode();
+  }
 });
 
 el.btnQueries.addEventListener('click', () => {
   persistPrefs({ highlightQueries: !state.prefs.highlightQueries });
-  renderCode();
+  if (state.compareMode !== 'off') renderCompareView(false);
+  else renderCode();
 });
 
 el.btnWrap.addEventListener('click', () => {
@@ -1119,7 +1794,9 @@ el.btnFontPlus.addEventListener('click', () => {
 });
 
 el.btnReload.addEventListener('click', () => {
-  if (state.file) openFile(state.file.filePath, state.activeLine);
+  if (state.file) {
+    openFile(state.file.filePath, state.activeLine, state.selectedBaseId, state.compareMode);
+  }
 });
 
 let allCodeSelected = false;
@@ -1364,6 +2041,83 @@ el.btnDiff.addEventListener('click', () => {
   const next = state.prefs.showDiff === false;
   persistPrefs({ showDiff: next });
 });
+
+function jumpDiffHunk(delta) {
+  if (state.compareMode !== 'off') {
+    const rows = state.compareHunkRows || [];
+    if (rows.length === 0) return;
+    if (state.compareHunkIndex >= 0 && rows[state.compareHunkIndex]) {
+      rows[state.compareHunkIndex].classList.remove('cmp-hunk-focus');
+    }
+    if (state.compareHunkIndex < 0) {
+      state.compareHunkIndex = delta > 0 ? 0 : rows.length - 1;
+    } else {
+      state.compareHunkIndex = (state.compareHunkIndex + delta + rows.length) % rows.length;
+    }
+    const row = rows[state.compareHunkIndex];
+    row.classList.add('cmp-hunk-focus');
+    row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setStatus(`Изменение ${state.compareHunkIndex + 1} / ${rows.length}`);
+    return;
+  }
+
+  if (!state.diffHunks || state.diffHunks.length === 0) return;
+  if (state.diffHunkIndex < 0) {
+    const cur = state.activeLine || getTopVisibleLine();
+    if (delta > 0) {
+      const nextIdx = state.diffHunks.findIndex((ln) => ln > cur);
+      state.diffHunkIndex = nextIdx >= 0 ? nextIdx : 0;
+    } else {
+      let prevIdx = state.diffHunks.length - 1;
+      for (let i = state.diffHunks.length - 1; i >= 0; i--) {
+        if (state.diffHunks[i] < cur) {
+          prevIdx = i;
+          break;
+        }
+      }
+      state.diffHunkIndex = prevIdx;
+    }
+  } else {
+    state.diffHunkIndex = (state.diffHunkIndex + delta + state.diffHunks.length) % state.diffHunks.length;
+  }
+  const targetLn = state.diffHunks[state.diffHunkIndex];
+  scrollToLine(targetLn, { align: 'center' });
+  setStatus(`Изменение ${state.diffHunkIndex + 1} / ${state.diffHunks.length} (стр. ${targetLn})`);
+}
+
+if (el.btnDiffPrev) el.btnDiffPrev.addEventListener('click', () => jumpDiffHunk(-1));
+if (el.btnDiffNext) el.btnDiffNext.addEventListener('click', () => jumpDiffHunk(1));
+
+if (el.btnCompare) {
+  el.btnCompare.addEventListener('click', () => {
+    if (state.compareMode !== 'off') exitCompareMode();
+    else enterCompareMode();
+  });
+}
+
+for (const btn of el.compareSegBtns) {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.mode;
+    if (!mode || state.compareMode === mode) return;
+    if (mode === 'inline' || mode === 'side' || mode === 'orig') {
+      persistPrefs({ compareLayout: mode });
+      enterCompareMode(mode);
+    }
+  });
+}
+
+if (el.btnCompareOnlyChanges) {
+  el.btnCompareOnlyChanges.addEventListener('click', () => {
+    setCompareContextCollapsed(!state.compareOnlyChanges);
+  });
+}
+
+if (el.diffBaseSelect) {
+  el.diffBaseSelect.addEventListener('change', () => {
+    if (!state.file) return;
+    openFile(state.file.filePath, state.activeLine, el.diffBaseSelect.value, state.compareMode);
+  });
+}
 
 el.btnSearchClose.addEventListener('click', () => {
   el.searchBar.classList.add('hidden');

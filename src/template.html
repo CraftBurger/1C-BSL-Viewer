@@ -62,6 +62,13 @@
               <option value="1.48">Свободный (1.48)</option>
             </select>
           </label>
+          <label class="settings-row">
+            <span>База для сравнения (Diff)</span>
+            <select class="select-ctrl" id="diffBaseDirSelect">
+              <option value="auto">Авто (из чата / конфигурация)</option>
+              <option value="none">Отключено (только Git / сессия)</option>
+            </select>
+          </label>
           <label class="settings-check">
             <input type="checkbox" id="chkFoldComments" checked />
             <span>Сворачивать комментарии при открытии</span>
@@ -97,7 +104,22 @@
       <main class="editor-pane">
         <div class="file-header">
           <span class="file-title" id="fileTitle">Файл не выбран</span>
-          <span class="file-meta" id="fileMeta"></span>
+        </div>
+        <div class="file-subbar">
+          <select class="select-ctrl diff-base-select hidden" id="diffBaseSelect" title="Выбрать эталон из цепочки сравнения"></select>
+          <span class="diff-source-badge hidden" id="diffSourceBadge"></span>
+          <div class="diff-nav hidden" id="diffNav">
+            <button class="btn btn-compact" id="btnDiffPrev" type="button" title="Предыдущее изменение">↑</button>
+            <button class="btn btn-compact" id="btnDiffNext" type="button" title="Следующее изменение">↓</button>
+          </div>
+          <button class="btn btn-compact hidden" id="btnCompare" type="button" title="Показать модуль до и после изменений">Сравнить</button>
+          <div class="compare-seg hidden" id="compareSeg">
+            <button class="compare-seg-btn" data-mode="inline" type="button" title="Удаленные и добавленные строки в одном потоке">Встроенно</button>
+            <button class="compare-seg-btn" data-mode="side" type="button" title="Две колонки рядом: Было и Стало">Рядом</button>
+            <button class="compare-seg-btn" data-mode="orig" type="button" title="Показать только исходную версию (Было)">Было</button>
+          </div>
+          <button class="btn btn-compact hidden" id="btnCompareOnlyChanges" type="button" title="Свернуть длинные неизмененные участки (оставить 4 строки контекста)">Только изм.</button>
+          <span class="file-meta file-meta-right" id="fileMeta"></span>
         </div>
 
         <div class="search-bar hidden" id="searchBar">
@@ -123,6 +145,7 @@
           <table class="code-table" id="codeTable" style="display:none">
             <tbody id="codeBody"></tbody>
           </table>
+          <div class="compare-view hidden" id="compareView"></div>
         </div>
       </main>
     </div>
