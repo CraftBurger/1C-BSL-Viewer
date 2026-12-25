@@ -689,9 +689,13 @@ function parseUnifiedDiffHunks(diffText) {
   return { added, modified, deletedAfter };
 }
 
-// Кеш поиска корня Git-репозитория и результатов git diff по (mtime, size, HEAD/index)
+// Максимальный размер файла для расчета diff и режима Сравнить (2 МБ)
+const MAX_DIFF_SIZE_BYTES = 2 * 1024 * 1024;
+
+// Кеш поиска корня Git-репозитория и результатов git diff / untracked по (mtime, size, HEAD/index)
 const gitRootCache = new Map();
 const gitDiffCache = new Map();
+const gitUntrackedCache = new Map();
 
 function findGitRoot(filePath) {
   let cur = path.dirname(path.resolve(filePath));
@@ -760,8 +764,8 @@ function computeGitDiff(resolvedPath) {
     const base = path.basename(resolvedPath);
     const out = execFileSync(
       'git',
-      ['-C', dir, 'diff', '--unified=0', '--no-color', 'HEAD', '--', base],
-      { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }
+      ['-C', dir, '-c', 'core.quotepath=false', 'diff', '--unified=0', '--no-color', 'HEAD', '--', base],
+      { encoding: 'utf8', timeout: 2000, maxBuffer: 5 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
     );
     if (out && out.trim()) {
       const parsed = parseUnifiedDiffHunks(out);
@@ -786,23 +790,77 @@ function computeGitDiff(resolvedPath) {
   return result;
 }
 
+// Проверяет, является ли файл новым неотслеживаемым (untracked) в Git-репозитории
+function isGitUntracked(resolvedPath) {
+  const gitRoot = findGitRoot(resolvedPath);
+  if (!gitRoot) return false;
+
+  const key = resolvedPath.toLowerCase();
+  let fileStat;
+  try {
+    fileStat = fs.statSync(resolvedPath);
+  } catch {
+    return false;
+  }
+  const repoStamp = getGitRepoStamp(gitRoot);
+  const cached = gitUntrackedCache.get(key);
+  if (
+    cached &&
+    cached.mtimeMs === fileStat.mtimeMs &&
+    cached.size === fileStat.size &&
+    cached.repoStamp === repoStamp
+  ) {
+    return cached.untracked;
+  }
+
+  let untracked = false;
+  try {
+    const dir = path.dirname(resolvedPath);
+    const base = path.basename(resolvedPath);
+    const out = execFileSync(
+      'git',
+      ['-C', dir, '-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '--', base],
+      { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    untracked = Boolean(out && out.trim());
+  } catch {
+    untracked = false;
+  }
+
+  gitUntrackedCache.set(key, {
+    mtimeMs: fileStat.mtimeMs,
+    size: fileStat.size,
+    repoStamp,
+    untracked,
+  });
+  return untracked;
+}
+
 // Читает версию файла из Git HEAD (для режима сравнения Было/Стало в Git-репозиториях)
 function readGitHeadContent(resolvedPath) {
   try {
     const dir = path.dirname(resolvedPath);
     const base = path.basename(resolvedPath);
-    const prefix = execFileSync('git', ['-C', dir, 'rev-parse', '--show-prefix'], {
-      encoding: 'utf8',
-      timeout: 1500,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    const prefix = execFileSync(
+      'git',
+      ['-C', dir, '-c', 'core.quotepath=false', 'rev-parse', '--show-prefix'],
+      {
+        encoding: 'utf8',
+        timeout: 1500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }
+    ).trim();
     const gitRel = (prefix ? `${prefix}${base}` : base).replace(/\\/g, '/');
-    let text = execFileSync('git', ['-C', dir, 'show', `HEAD:${gitRel}`], {
-      encoding: 'utf8',
-      timeout: 2000,
-      maxBuffer: 5 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
+    let text = execFileSync(
+      'git',
+      ['-C', dir, '-c', 'core.quotepath=false', 'show', `HEAD:${gitRel}`],
+      {
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 5 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }
+    );
     if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
     return text;
   } catch {
@@ -1008,6 +1066,8 @@ function getFileDiff(resolvedPath, content, prefs, preferredBaseId = '') {
   const key = resolvedPath.toLowerCase();
   const baseInfo = resolveBaseFile(resolvedPath, prefs);
   const gitDiff = computeGitDiff(resolvedPath);
+  const gitNew = !gitDiff && isGitUntracked(resolvedPath);
+  const isNewFile = gitNew || (baseInfo.hadBaseDirs && baseInfo.bases.length === 0);
 
   if (!sessionSnapshots.has(key)) {
     sessionSnapshots.set(key, content);
@@ -1043,7 +1103,7 @@ function getFileDiff(resolvedPath, content, prefs, preferredBaseId = '') {
       const sesDiff = computeSessionDiff(prevSession, content);
       if (sesDiff) {
         return withMeta(
-          baseInfo.hadBaseDirs && baseInfo.bases.length === 0
+          isNewFile
             ? { ...sesDiff, source: 'new_session' }
             : sesDiff,
           'session'
@@ -1054,7 +1114,7 @@ function getFileDiff(resolvedPath, content, prefs, preferredBaseId = '') {
     if (chosen) {
       try {
         const baseStat = fs.statSync(chosen.path);
-        if (baseStat.size <= 400 * 1024) {
+        if (baseStat.size <= MAX_DIFF_SIZE_BYTES) {
           const baseContent = readTextWithoutBom(chosen.path);
           const baseDiff = computeSessionDiff(baseContent, content);
           if (baseDiff) {
@@ -1099,7 +1159,7 @@ function getFileDiff(resolvedPath, content, prefs, preferredBaseId = '') {
     const firstBase = baseInfo.bases[0];
     try {
       const baseStat = fs.statSync(firstBase.path);
-      if (baseStat.size <= 400 * 1024) {
+      if (baseStat.size <= MAX_DIFF_SIZE_BYTES) {
         const baseContent = readTextWithoutBom(firstBase.path);
         const baseDiff = computeSessionDiff(baseContent, content);
         if (baseDiff) {
@@ -1137,13 +1197,13 @@ function getFileDiff(resolvedPath, content, prefs, preferredBaseId = '') {
   if (hasSessionDiff) {
     const sesDiff = computeSessionDiff(prevSession, content);
     if (sesDiff) {
-      if (baseInfo.hadBaseDirs) {
+      if (isNewFile) {
         return withMeta({ ...sesDiff, source: 'new_session' }, 'session');
       }
       return withMeta(sesDiff, 'session');
     }
   }
-  if (baseInfo.hadBaseDirs) {
+  if (isNewFile) {
     return withMeta(
       { source: 'new', basePath: '', baseLabel: '', added: [], modified: [], deletedAfter: [] },
       ''
@@ -1159,8 +1219,8 @@ function getFileCompare(filePath, baseId = '', prefsInput = null) {
   if (!stat.isFile()) {
     throw new Error(`Указанный путь не является файлом: ${resolved}`);
   }
-  if (stat.size > 400 * 1024) {
-    throw new Error('Файл слишком большой для сравнения (лимит 400 КБ)');
+  if (stat.size > MAX_DIFF_SIZE_BYTES) {
+    throw new Error('Файл слишком большой для сравнения (лимит 2 МБ)');
   }
   const content = readTextWithoutBom(resolved);
   const key = resolved.toLowerCase();
@@ -1173,6 +1233,9 @@ function getFileCompare(filePath, baseId = '', prefsInput = null) {
 
   if (effectiveBaseId === 'git:HEAD') {
     baseContent = readGitHeadContent(resolved);
+    if (baseContent === null && computeGitDiff(resolved)) {
+      baseContent = '';
+    }
     baseLabel = 'Git HEAD';
     basePath = 'Git HEAD';
   } else if (effectiveBaseId === 'session') {
@@ -1194,9 +1257,10 @@ function getFileCompare(filePath, baseId = '', prefsInput = null) {
 
   // Если явный baseId не задан или не сработал - берем приоритетный доступный эталон
   if (baseContent === null) {
-    const gitText = computeGitDiff(resolved) ? readGitHeadContent(resolved) : null;
-    if (gitText !== null) {
-      baseContent = gitText;
+    const hasGitDiff = Boolean(computeGitDiff(resolved));
+    const gitText = hasGitDiff ? readGitHeadContent(resolved) : null;
+    if (hasGitDiff) {
+      baseContent = gitText !== null ? gitText : '';
       baseLabel = 'Git HEAD';
       basePath = 'Git HEAD';
       effectiveBaseId = 'git:HEAD';
@@ -1230,25 +1294,43 @@ function getFileCompare(filePath, baseId = '', prefsInput = null) {
 }
 
 // Быстро определяет реальный статус файла для бейджа в списке модулей ('changed' | 'new' | 'new_session' | 'none')
-function getFileChangeStatus(resolvedPath, prefs, gitDirtyRelSet = null, gitRootForBatch = '') {
+function getFileChangeStatus(
+  resolvedPath,
+  prefs,
+  gitDirtyRelSet = null,
+  gitRootForBatch = '',
+  gitUntrackedRelSet = null
+) {
   try {
     const stat = fs.statSync(resolvedPath);
-    if (!stat.isFile() || stat.size > 400 * 1024) return 'none';
+    if (!stat.isFile() || stat.size > MAX_DIFF_SIZE_BYTES) return 'none';
+    const key = resolvedPath.toLowerCase();
+    let isGitNew = false;
+
     if (gitDirtyRelSet && gitRootForBatch) {
       const rel = path.relative(gitRootForBatch, resolvedPath).replace(/\\/g, '/').toLowerCase();
       if (gitDirtyRelSet.has(rel)) return 'changed';
-    } else if (computeGitDiff(resolvedPath)) {
-      return 'changed';
+      if (gitUntrackedRelSet && gitUntrackedRelSet.has(rel)) isGitNew = true;
+    } else {
+      if (computeGitDiff(resolvedPath)) return 'changed';
+      if (isGitUntracked(resolvedPath)) isGitNew = true;
+    }
+
+    if (isGitNew) {
+      if (sessionSnapshots.has(key)) {
+        const content = readTextWithoutBom(resolvedPath);
+        if (sessionSnapshots.get(key) !== content) return 'new_session';
+      }
+      return 'new';
     }
 
     const baseInfo = resolveBaseFile(resolvedPath, prefs);
     const content = readTextWithoutBom(resolvedPath);
-    const key = resolvedPath.toLowerCase();
 
     if (baseInfo.bases.length > 0) {
       const firstBase = baseInfo.bases[0];
       const baseStat = fs.statSync(firstBase.path);
-      if (baseStat.size <= 400 * 1024) {
+      if (baseStat.size <= MAX_DIFF_SIZE_BYTES) {
         const baseContent = readTextWithoutBom(firstBase.path);
         return baseContent !== content ? 'changed' : 'none';
       }
@@ -1267,7 +1349,7 @@ function getFileChangeStatus(resolvedPath, prefs, gitDirtyRelSet = null, gitRoot
 function attachChangeStatuses(fileList, prefs, maxCount = 40) {
   if (!Array.isArray(fileList) || fileList.length === 0 || fileList.length > maxCount) return;
 
-  // Группируем файлы по Git-репозиториям, чтобы выполнить 1 пакетный git diff --name-only вместо N запусков
+  // Группируем файлы по Git-репозиториям, чтобы выполнить пакетные git-запросы вместо N запусков
   const byGitRoot = new Map();
   for (const item of fileList) {
     if (!item || !item.path || (item.type && item.type !== 'file')) continue;
@@ -1279,13 +1361,15 @@ function attachChangeStatuses(fileList, prefs, maxCount = 40) {
     }
   }
   const dirtyByRoot = new Map();
+  const untrackedByRoot = new Map();
   for (const [key, info] of byGitRoot.entries()) {
     const dirtySet = new Set();
+    const untrackedSet = new Set();
     try {
       const out = execFileSync(
         'git',
-        ['-C', info.root, 'diff', '--name-only', 'HEAD', '--', ...info.rels],
-        { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }
+        ['-C', info.root, '-c', 'core.quotepath=false', 'diff', '--name-only', 'HEAD', '--', ...info.rels],
+        { encoding: 'utf8', timeout: 2000, maxBuffer: 5 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
       );
       for (const ln of String(out || '').split(/\r?\n/)) {
         const clean = ln.trim().replace(/^"|"$/g, '').replace(/\\/g, '/').toLowerCase();
@@ -1294,14 +1378,39 @@ function attachChangeStatuses(fileList, prefs, maxCount = 40) {
     } catch {
       // Игнорируем ошибку пакетного git diff
     }
+    try {
+      const outUntracked = execFileSync(
+        'git',
+        [
+          '-C',
+          info.root,
+          '-c',
+          'core.quotepath=false',
+          'ls-files',
+          '--others',
+          '--exclude-standard',
+          '--',
+          ...info.rels,
+        ],
+        { encoding: 'utf8', timeout: 2000, maxBuffer: 5 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      for (const ln of String(outUntracked || '').split(/\r?\n/)) {
+        const clean = ln.trim().replace(/^"|"$/g, '').replace(/\\/g, '/').toLowerCase();
+        if (clean) untrackedSet.add(clean);
+      }
+    } catch {
+      // Игнорируем ошибку пакетного git ls-files
+    }
     dirtyByRoot.set(key, dirtySet);
+    untrackedByRoot.set(key, untrackedSet);
   }
 
   for (const item of fileList) {
     if (item && item.path && (!item.type || item.type === 'file')) {
       const gr = findGitRoot(item.path);
       const dirtySet = gr ? dirtyByRoot.get(gr.toLowerCase()) || null : null;
-      item.changeStatus = getFileChangeStatus(item.path, prefs, dirtySet, gr);
+      const untrackedSet = gr ? untrackedByRoot.get(gr.toLowerCase()) || null : null;
+      item.changeStatus = getFileChangeStatus(item.path, prefs, dirtySet, gr, untrackedSet);
     }
   }
 }
@@ -1319,7 +1428,7 @@ function readBslFile(filePath, prefsInput = null, preferredBaseId = '') {
   const content = readTextWithoutBom(resolved);
   const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
   const desc = describe1CModule(resolved);
-  const diff = stat.size <= 400 * 1024
+  const diff = stat.size <= MAX_DIFF_SIZE_BYTES
     ? getFileDiff(resolved, content, prefs, preferredBaseId)
     : { source: 'none', added: [], modified: [], deletedAfter: [], availableBases: [], activeBaseId: '', hasBase: false };
   return {
@@ -1548,7 +1657,7 @@ function resolveInitialTarget(inputPath, prefs, rootDir) {
 }
 
 const server = new Server(
-  { name: 'bsl-viewer', version: '1.2.1' },
+  { name: 'bsl-viewer', version: '1.2.2' },
   { capabilities: { tools: {}, resources: {} } }
 );
 
@@ -1717,6 +1826,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           query: { type: 'string' },
           limit: { type: 'number' },
         },
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    {
+      name: 'get_file_statuses',
+      description: 'Возвращает актуальные статусы изменений для списка файлов (внутренний инструмент UI)',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          paths: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+        required: ['paths'],
       },
       _meta: {
         ui: { visibility: ['app'] },
@@ -2037,6 +2163,28 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return {
         content: [{ type: 'text', text: `Найдено файлов: ${found.files.length} из ${found.totalFound}` }],
         structuredContent: found,
+      };
+    }
+
+    if (name === 'get_file_statuses') {
+      const prefs = loadPrefs();
+      const rawPaths = Array.isArray(args.paths) ? args.paths.slice(0, 40) : [];
+      const items = [];
+      for (const p of rawPaths) {
+        if (typeof p !== 'string' || !p.trim()) continue;
+        const resolved = path.resolve(p.trim());
+        if (fs.existsSync(resolved)) {
+          items.push({ path: resolved, type: 'file' });
+        }
+      }
+      attachChangeStatuses(items, prefs, 40);
+      const statuses = {};
+      for (const it of items) {
+        statuses[it.path.toLowerCase()] = it.changeStatus || 'none';
+      }
+      return {
+        content: [{ type: 'text', text: `Обновлены статусы для ${items.length} файлов` }],
+        structuredContent: { statuses },
       };
     }
 

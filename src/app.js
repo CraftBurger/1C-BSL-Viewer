@@ -42,6 +42,7 @@ const state = {
   batchTitle: '',
   file: null,
   outline: [],
+  outlineDiffStats: new Map(),
   foldMap: new Map(),
   foldedLines: new Set(),
   visibleRows: [],
@@ -133,7 +134,7 @@ const el = {
   statusRight: document.getElementById('statusRight'),
 };
 
-const app = new App({ name: '1C BSL Viewer', version: '1.2.1' }, {});
+const app = new App({ name: '1C BSL Viewer', version: '1.2.2' }, {});
 
 function setStatus(msg) {
   el.statusLeft.textContent = msg;
@@ -149,6 +150,7 @@ function applyPrefsToDom() {
   const showDiff = state.prefs.showDiff !== false;
   if (el.btnDiff) el.btnDiff.classList.toggle('active', showDiff);
   if (el.codeTable) el.codeTable.classList.toggle('diff-hidden', !showDiff);
+  if (el.sideList) el.sideList.classList.toggle('diff-hidden', !showDiff);
   const fontKey = FONT_FAMILY_MAP[state.prefs.fontFamily] ? state.prefs.fontFamily : 'consolas';
   const fontSize = state.prefs.fontSize || 13;
   const lineHeight = Number(state.prefs.lineHeight) || 1.25;
@@ -293,6 +295,33 @@ function recordFileStatuses(list) {
   }
 }
 
+// Асинхронно подтягивает актуальные статусы файлов с сервера (убирает устаревшие бейджи при открытии старых карточек из чата)
+async function refreshFileStatuses(paths) {
+  if (!Array.isArray(paths) || paths.length === 0 || paths.length > 40) return;
+  const unique = Array.from(new Set(paths.filter((p) => typeof p === 'string' && p.trim())));
+  if (unique.length === 0) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'get_file_statuses',
+      arguments: { paths: unique },
+    });
+    if (res.isError || !res.structuredContent?.statuses) return;
+    const statuses = res.structuredContent.statuses;
+    let changed = false;
+    for (const [lowPath, st] of Object.entries(statuses)) {
+      if (state.fileStatuses.get(lowPath) !== st) {
+        state.fileStatuses.set(lowPath, st);
+        changed = true;
+      }
+    }
+    if (changed && (state.activeTab === 'quick' || state.activeTab === 'dir')) {
+      renderSideList();
+    }
+  } catch {
+    // Фоновое обновление статусов не должно мешать основному просмотру
+  }
+}
+
 function renderStatusBadgeHtml(filePath) {
   const st = state.fileStatuses.get(String(filePath || '').toLowerCase()) || 'none';
   if (st === 'new' || st === 'new_session') {
@@ -380,16 +409,26 @@ function renderSideList() {
       let icon = '#';
       let iconCls = 'icon-region';
       if (it.kind === 'proc') {
-        icon = 'П';
+        icon = 'p()';
         iconCls = 'icon-proc';
       } else if (it.kind === 'func') {
-        icon = 'Ф';
+        icon = 'f()';
         iconCls = 'icon-func';
       }
       const badges = [];
       if (it.isExport) badges.push('Экспорт');
       if (it.directive) badges.push(it.directive);
-      div.innerHTML = `<span class="item-icon ${iconCls}">${icon}</span><span>${escapeText(it.name)}</span>` +
+      const diffStat = state.outlineDiffStats.get(it.line) || null;
+      let diffBadgeHtml = '';
+      if (diffStat) {
+        const diffTxt = formatRangeDiffText(diffStat);
+        const isAddOnly = diffStat.add > 0 && diffStat.mod === 0 && diffStat.del === 0;
+        diffBadgeHtml = `<span class="outline-diff-badge ${isAddOnly ? 'is-add' : 'is-mod'}" title="Изменения внутри: ${diffTxt}">${diffTxt}</span>`;
+        badges.push(`изм: ${diffTxt}`);
+      }
+      div.innerHTML =
+        `<span class="item-icon ${iconCls}">${icon}</span><span class="outline-name">${escapeText(it.name)}</span>` +
+        diffBadgeHtml +
         `<span class="item-badge">${it.line}</span>`;
       div.title = `${it.name} (стр. ${it.line})${badges.length ? ' - ' + badges.join(', ') : ''}`;
       div.addEventListener('click', () => scrollToLine(it.line, { align: 'top', fromOutline: true }));
@@ -452,6 +491,7 @@ function renderCode() {
     el.emptyState.style.display = 'block';
     el.fileTitle.textContent = 'Файл не выбран';
     el.fileMeta.textContent = '';
+    updateFoldButtonsTitle();
     return;
   }
 
@@ -608,7 +648,8 @@ function renderCode() {
     }
   }
 
-  // Вычисляем маску скрытых строк заранее, чтобы отрендерить таблицу одним проходом (1 reflow вместо 2)
+  // Вычисляем маску скрытых строк и префиксные суммы diff за один проход O(N),
+  // чтобы мгновенно показывать изменения внутри свернутых методов, областей и в структуре модуля
   const totalLines = htmlLines.length;
   const hiddenMask = new Uint8Array(totalLines + 1);
   for (const startLine of state.foldedLines) {
@@ -620,6 +661,34 @@ function renderCode() {
     }
   }
 
+  const addPrefix = new Int32Array(totalLines + 1);
+  const modPrefix = new Int32Array(totalLines + 1);
+  const delPrefix = new Int32Array(totalLines + 1);
+  for (const ln of diffAddSet) if (ln >= 1 && ln <= totalLines) addPrefix[ln] = 1;
+  for (const ln of diffModSet) if (ln >= 1 && ln <= totalLines) modPrefix[ln] = 1;
+  for (const ln of diffDelSet) if (ln >= 1 && ln <= totalLines) delPrefix[ln] = 1;
+  for (let i = 1; i <= totalLines; i++) {
+    addPrefix[i] += addPrefix[i - 1];
+    modPrefix[i] += modPrefix[i - 1];
+    delPrefix[i] += delPrefix[i - 1];
+  }
+
+  const calcRangeDiff = (startLine, endLine) => {
+    if (totalLines === 0 || diffTotal === 0) return null;
+    const s = Math.max(1, Math.min(startLine, totalLines));
+    const e = Math.max(s, Math.min(endLine || startLine, totalLines));
+    const add = addPrefix[e] - addPrefix[s - 1];
+    const mod = modPrefix[e] - modPrefix[s - 1];
+    const del = delPrefix[e] - delPrefix[s - 1];
+    return add + mod + del > 0 ? { add, mod, del } : null;
+  };
+
+  state.outlineDiffStats = new Map();
+  for (const it of state.outline) {
+    const st = calcRangeDiff(it.line, it.endLine || it.line);
+    if (st) state.outlineDiffStats.set(it.line, st);
+  }
+
   const rowParts = new Array(totalLines);
   for (let i = 0; i < totalLines; i++) {
     const lineNum = i + 1;
@@ -629,15 +698,10 @@ function renderCode() {
     const diffCls =
       (diffAddSet.has(lineNum) ? ' diff-add' : diffModSet.has(lineNum) ? ' diff-mod' : '') +
       (diffDelSet.has(lineNum) ? ' diff-del' : '');
-    const rowCls =
-      'code-row' +
-      (state.activeLine === lineNum ? ' active-line' : '') +
-      diffCls +
-      (isHidden ? ' folded-hidden' : '') +
-      (isFolded ? ' is-folded' : '');
 
     let foldCell = '';
     let ellipsisHtml = '';
+    let foldDiffCls = '';
     if (foldItem) {
       const btnCls = isFolded ? 'fold-btn collapsed' : 'fold-btn';
       const btnTxt = isFolded ? '+' : '-';
@@ -645,7 +709,25 @@ function renderCode() {
       foldCell = `<button type="button" class="${btnCls}" data-fold-line="${lineNum}" title="${btnTitle}">${btnTxt}</button>`;
       const hiddenCount = foldItem.endLine - foldItem.line;
       ellipsisHtml = `<span class="fold-ellipsis" data-expand-line="${lineNum}" title="Развернуть (Ctrl+Num+)">... (${hiddenCount} стр.)</span>`;
+
+      const innerDiff = calcRangeDiff(foldItem.line, foldItem.endLine);
+      if (innerDiff) {
+        const diffTxt = formatRangeDiffText(innerDiff);
+        const isAddOnly = innerDiff.add > 0 && innerDiff.mod === 0 && innerDiff.del === 0;
+        foldDiffCls = isAddOnly ? ' diff-folded-add' : ' diff-folded-mod';
+        ellipsisHtml +=
+          `<span class="fold-diff-badge ${isAddOnly ? 'is-add' : 'is-mod'}" data-expand-line="${lineNum}" ` +
+          `title="Внутри есть изменения (${diffTxt}) - нажмите, чтобы развернуть">изм: ${diffTxt}</span>`;
+      }
     }
+
+    const rowCls =
+      'code-row' +
+      (state.activeLine === lineNum ? ' active-line' : '') +
+      diffCls +
+      foldDiffCls +
+      (isHidden ? ' folded-hidden' : '') +
+      (isFolded ? ' is-folded' : '');
 
     rowParts[i] =
       `<tr class="${rowCls}" data-line="${lineNum}">` +
@@ -668,6 +750,7 @@ function renderCode() {
   outlineLockedByClick = false;
 
   updateActiveOutlineForLine(state.activeLine || 1, false);
+  updateFoldButtonsTitle();
 
   el.statusRight.textContent = `${state.prefs.theme === 'dark' ? 'Темная 1С' : 'Конфигуратор 1С'} | ${
     state.prefs.highlightQueries ? 'BSL + Запросы' : 'Только BSL'
@@ -680,6 +763,15 @@ function renderCode() {
   if (state.searchQuery) {
     runSearch(state.searchQuery, false);
   }
+}
+
+function formatRangeDiffText(stat) {
+  if (!stat) return '';
+  const parts = [];
+  if (stat.add > 0) parts.push(`+${stat.add}`);
+  if (stat.mod > 0) parts.push(`~${stat.mod}`);
+  if (stat.del > 0) parts.push(`-${stat.del}`);
+  return parts.join(' ');
 }
 
 function findOutlineAtLine(lineNum) {
@@ -792,6 +884,129 @@ function applyFolds() {
     }
   }
   state.visibleRows = visibleRows;
+  updateFoldButtonsTitle();
+}
+
+// Обновляет доступность и подсказки кнопок действий редактора ("-", "+", "Поиск") для текущего режима
+function updateFoldButtonsTitle() {
+  if (el.btnSearch) {
+    const searchUnavailable = !state.file || state.compareMode !== 'off';
+    el.btnSearch.disabled = searchUnavailable;
+    el.btnSearch.title = !state.file
+      ? 'Откройте модуль для поиска'
+      : state.compareMode !== 'off'
+        ? 'Поиск по модулю недоступен в режиме сравнения'
+        : 'Поиск по модулю (Ctrl+F)';
+    if (searchUnavailable && el.searchBar && !el.searchBar.classList.contains('hidden')) {
+      el.searchBar.classList.add('hidden');
+      runSearch('', false);
+    }
+  }
+  if (!el.btnFoldAll || !el.btnUnfoldAll) return;
+  if (state.compareMode === 'inline' || state.compareMode === 'side') {
+    el.btnFoldAll.disabled = true;
+    el.btnUnfoldAll.disabled = true;
+    el.btnFoldAll.title = 'Сворачивание методов и областей недоступно в этом режиме сравнения (используйте "Только изм.")';
+    el.btnUnfoldAll.title = 'Разворачивание методов и областей недоступно в этом режиме сравнения (используйте "Только изм.")';
+    return;
+  }
+  const map = state.compareMode === 'orig' ? state.origFoldMap : state.foldMap;
+  const folded = state.compareMode === 'orig' ? state.origFoldedLines : state.foldedLines;
+  if (!state.file || !map || map.size === 0) {
+    el.btnFoldAll.disabled = true;
+    el.btnUnfoldAll.disabled = true;
+    el.btnFoldAll.title = 'Нет областей, методов или комментариев для сворачивания';
+    el.btnUnfoldAll.title = 'Нет областей, методов или комментариев для разворачивания';
+    return;
+  }
+
+  let hasUnfoldedNonRegion = false;
+  let hasUnfoldedRegion = false;
+  let hasFoldedRegion = false;
+  let hasFoldedNonRegion = false;
+
+  for (const it of map.values()) {
+    const isFolded = folded.has(it.line);
+    if (it.kind === 'region') {
+      if (isFolded) hasFoldedRegion = true;
+      else hasUnfoldedRegion = true;
+    } else {
+      if (isFolded) hasFoldedNonRegion = true;
+      else hasUnfoldedNonRegion = true;
+    }
+  }
+
+  el.btnFoldAll.disabled = !(hasUnfoldedNonRegion || hasUnfoldedRegion);
+  el.btnUnfoldAll.disabled = !(hasFoldedRegion || hasFoldedNonRegion);
+
+  if (hasUnfoldedNonRegion && hasUnfoldedRegion) {
+    el.btnFoldAll.title = 'Свернуть методы и комментарии (1-й шаг; повторно - области) [Ctrl+Shift+Num-]';
+  } else if (hasUnfoldedNonRegion) {
+    el.btnFoldAll.title = 'Свернуть методы и комментарии [Ctrl+Shift+Num-]';
+  } else if (hasUnfoldedRegion) {
+    el.btnFoldAll.title = 'Свернуть области (2-й шаг) [Ctrl+Shift+Num-]';
+  } else {
+    el.btnFoldAll.title = 'Все области, методы и комментарии уже свернуты [Ctrl+Shift+Num-]';
+  }
+
+  if (hasFoldedRegion && hasFoldedNonRegion) {
+    el.btnUnfoldAll.title = 'Развернуть области (1-й шаг; повторно - методы и комментарии) [Ctrl+Shift+Num+]';
+  } else if (hasFoldedRegion) {
+    el.btnUnfoldAll.title = 'Развернуть области [Ctrl+Shift+Num+]';
+  } else if (hasFoldedNonRegion) {
+    el.btnUnfoldAll.title = 'Развернуть методы и комментарии (2-й шаг) [Ctrl+Shift+Num+]';
+  } else {
+    el.btnUnfoldAll.title = 'Все области, методы и комментарии уже развернуты [Ctrl+Shift+Num+]';
+  }
+}
+
+// Двухшаговое сворачивание/разворачивание:
+// Свернуть: 1) методы и комментарии, 2) области.
+// Развернуть: 1) области, 2) методы и комментарии.
+function stepFoldAll(foldMap, foldedLines, action) {
+  if (!foldMap || foldMap.size === 0) return 'noop';
+
+  if (action === 'collapse') {
+    let hasUnfoldedNonRegion = false;
+    let hasUnfoldedRegion = false;
+    for (const it of foldMap.values()) {
+      if (foldedLines.has(it.line)) continue;
+      if (it.kind === 'region') hasUnfoldedRegion = true;
+      else hasUnfoldedNonRegion = true;
+    }
+    if (hasUnfoldedNonRegion) {
+      for (const it of foldMap.values()) {
+        if (it.kind !== 'region') foldedLines.add(it.line);
+      }
+      return 'methods';
+    }
+    if (hasUnfoldedRegion) {
+      for (const startLine of foldMap.keys()) {
+        foldedLines.add(startLine);
+      }
+      return 'regions';
+    }
+    return 'noop';
+  }
+
+  let hasFoldedRegion = false;
+  for (const it of foldMap.values()) {
+    if (it.kind === 'region' && foldedLines.has(it.line)) {
+      hasFoldedRegion = true;
+      break;
+    }
+  }
+  if (hasFoldedRegion) {
+    for (const it of foldMap.values()) {
+      if (it.kind === 'region') foldedLines.delete(it.line);
+    }
+    return foldedLines.size > 0 ? 'regions' : 'all';
+  }
+  if (foldedLines.size > 0) {
+    foldedLines.clear();
+    return 'all';
+  }
+  return 'noop';
 }
 
 function unfoldAncestorsOfLine(lineNum) {
@@ -883,7 +1098,7 @@ function collapseCurrent() {
     collapseOrigCurrent();
     return;
   }
-  if (!state.file || state.foldMap.size === 0) return;
+  if (state.compareMode !== 'off' || !state.file || state.foldMap.size === 0) return;
   const anchor = getCurrentAnchorLine();
   const stack = getEnclosingFoldables(anchor);
   const target = stack.find((it) => !state.foldedLines.has(it.line));
@@ -897,7 +1112,7 @@ function expandCurrent() {
     expandOrigCurrent();
     return;
   }
-  if (!state.file || state.foldMap.size === 0) return;
+  if (state.compareMode !== 'off' || !state.file || state.foldMap.size === 0) return;
   const anchor = getCurrentAnchorLine();
   const stack = getEnclosingFoldables(anchor);
   const target = stack.find((it) => state.foldedLines.has(it.line));
@@ -911,24 +1126,26 @@ function collapseAll() {
     collapseOrigAll();
     return;
   }
-  if (state.compareMode === 'inline' || state.compareMode === 'side') {
-    setCompareContextCollapsed(true);
-    return;
-  }
-  if (!state.file || state.foldMap.size === 0) return;
-  for (const startLine of state.foldMap.keys()) {
-    state.foldedLines.add(startLine);
-  }
+  if (state.compareMode !== 'off' || !state.file || state.foldMap.size === 0) return;
+  const stage = stepFoldAll(state.foldMap, state.foldedLines, 'collapse');
   applyFolds();
   if (state.activeLine) {
     const row = el.codeBody.querySelector(`.code-row[data-line="${state.activeLine}"]`);
     if (row && row.classList.contains('folded-hidden')) {
-      const stack = getEnclosingFoldables(state.activeLine);
-      const outermost = stack[stack.length - 1];
-      if (outermost) setActiveLine(outermost.line, true);
+      const foldedStack = getEnclosingFoldables(state.activeLine).filter((it) =>
+        state.foldedLines.has(it.line)
+      );
+      const outermostFolded = foldedStack[foldedStack.length - 1];
+      if (outermostFolded) setActiveLine(outermostFolded.line, true);
     }
   }
-  setStatus('Свернуты все области, методы и комментарии');
+  if (stage === 'methods') {
+    setStatus('Свернуты методы и комментарии (нажмите еще раз, чтобы свернуть области)');
+  } else if (stage === 'regions') {
+    setStatus('Свернуты области, методы и комментарии');
+  } else {
+    setStatus('Все области, методы и комментарии уже свернуты');
+  }
 }
 
 function expandAll() {
@@ -936,14 +1153,16 @@ function expandAll() {
     expandOrigAll();
     return;
   }
-  if (state.compareMode === 'inline' || state.compareMode === 'side') {
-    setCompareContextCollapsed(false);
-    return;
-  }
-  if (!state.file) return;
-  state.foldedLines.clear();
+  if (state.compareMode !== 'off' || !state.file) return;
+  const stage = stepFoldAll(state.foldMap, state.foldedLines, 'expand');
   applyFolds();
-  setStatus('Развернуты все области, методы и комментарии');
+  if (stage === 'regions') {
+    setStatus('Развернуты области (нажмите еще раз, чтобы развернуть методы и комментарии)');
+  } else if (stage === 'all') {
+    setStatus('Развернуты все области, методы и комментарии');
+  } else {
+    setStatus('Все области, методы и комментарии уже развернуты');
+  }
 }
 
 function setActiveLine(lineNum, scrollOutlineIntoView = true, isTarget = false) {
@@ -1265,6 +1484,7 @@ function exitCompareMode() {
     }
     setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}`);
   }
+  updateFoldButtonsTitle();
 }
 
 function setOrigActiveLine(lineNum) {
@@ -1305,6 +1525,7 @@ function applyOrigFolds() {
       }
     }
   }
+  updateFoldButtonsTitle();
 }
 
 function toggleOrigFold(startLine) {
@@ -1349,15 +1570,27 @@ function expandOrigCurrent() {
 }
 
 function collapseOrigAll() {
-  for (const ln of state.origFoldMap.keys()) state.origFoldedLines.add(ln);
+  const stage = stepFoldAll(state.origFoldMap, state.origFoldedLines, 'collapse');
   applyOrigFolds();
-  setStatus('Свернуты все области, методы и комментарии (исходник)');
+  if (stage === 'methods') {
+    setStatus('Свернуты методы и комментарии исходника (повторно - области)');
+  } else if (stage === 'regions') {
+    setStatus('Свернуты области, методы и комментарии (исходник)');
+  } else {
+    setStatus('Все области, методы и комментарии исходника уже свернуты');
+  }
 }
 
 function expandOrigAll() {
-  state.origFoldedLines.clear();
+  const stage = stepFoldAll(state.origFoldMap, state.origFoldedLines, 'expand');
   applyOrigFolds();
-  setStatus('Развернуты все области, методы и комментарии (исходник)');
+  if (stage === 'regions') {
+    setStatus('Развернуты области исходника (повторно - методы и комментарии)');
+  } else if (stage === 'all') {
+    setStatus('Развернуты все области, методы и комментарии (исходник)');
+  } else {
+    setStatus('Все области, методы и комментарии исходника уже развернуты');
+  }
 }
 
 function setCompareContextCollapsed(collapsed) {
@@ -1925,6 +2158,7 @@ function renderCompareView(anchorLineInput = 0) {
     el.codeScroll.scrollTop = 0;
   }
   const modeTitle = mode === 'side' ? 'рядом' : mode === 'orig' ? 'исходник' : 'встроенно';
+  updateFoldButtonsTitle();
   setStatus(`Сравнение (${modeTitle}) с ${cmp.baseLabel || 'эталоном'}`);
 }
 
@@ -2077,6 +2311,10 @@ async function applyPayload(payload) {
   recordFileStatuses(payload.quickFiles);
   recordFileStatuses(payload.dirListing?.entries);
   renderModeBadge();
+  // Фоново актуализируем статусы (важно при повторном открытии ранее сохраненной карточки из чата)
+  if (state.quickFiles.length > 0 && state.quickFiles.length <= 40) {
+    refreshFileStatuses(state.quickFiles.map((f) => f.path));
+  }
   if (payload.file) {
     if (payload.deferredLoad) {
       await openFile(payload.file.filePath, payload.targetLine);
@@ -2412,7 +2650,7 @@ el.codeBody.addEventListener('click', (e) => {
     if (ln) toggleFold(ln);
     return;
   }
-  const ellipsis = target.closest('.fold-ellipsis');
+  const ellipsis = target.closest('[data-expand-line]');
   if (ellipsis) {
     e.stopPropagation();
     const ln = Number(ellipsis.dataset.expandLine);
@@ -2553,6 +2791,7 @@ function submitGotoLine() {
 }
 
 function openSearchBar(allowToggle = false) {
+  if (!state.file || state.compareMode !== 'off') return;
   const sel = getSelectedCodeInfo();
   closeGotoBar();
   if (allowToggle && !sel && !el.searchBar.classList.contains('hidden')) {

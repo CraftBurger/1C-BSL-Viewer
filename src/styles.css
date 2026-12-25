@@ -602,6 +602,15 @@ body.resizing {
   background: rgba(255, 210, 0, 0.35);
 }
 
+.icon-proc,
+.icon-func,
+.icon-region {
+  width: 24px;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11px;
+  letter-spacing: -0.3px;
+}
+
 .icon-proc {
   color: #0055cc;
 }
@@ -612,6 +621,64 @@ body.resizing {
 
 .icon-region {
   color: #963200;
+}
+
+.theme-dark .icon-proc {
+  color: #60a5fa;
+}
+
+.theme-dark .icon-func {
+  color: #c084fc;
+}
+
+.theme-dark .icon-region {
+  color: #fb923c;
+}
+
+.outline-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.outline-diff-badge {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: Consolas, "Courier New", monospace;
+  padding: 0 4px;
+  border-radius: 3px;
+  line-height: 15px;
+}
+
+.outline-diff-badge.is-add {
+  background: rgba(34, 197, 94, 0.16);
+  color: #15803d;
+}
+
+.outline-diff-badge.is-mod {
+  background: rgba(59, 130, 246, 0.16);
+  color: #1d4ed8;
+}
+
+.theme-dark .outline-diff-badge.is-add {
+  background: rgba(34, 197, 94, 0.22);
+  color: #86efac;
+}
+
+.theme-dark .outline-diff-badge.is-mod {
+  background: rgba(59, 130, 246, 0.24);
+  color: #93c5fd;
+}
+
+.outline-diff-badge + .item-badge {
+  margin-left: 4px;
+}
+
+.side-list.diff-hidden .outline-diff-badge {
+  display: none;
 }
 
 .item-badge {
@@ -1251,6 +1318,88 @@ body.resizing {
 .fold-ellipsis:hover {
   border-color: var(--ui-accent);
   color: var(--ui-accent);
+}
+
+/* Индикатор изменений внутри свернутого метода / области / комментария */
+.fold-diff-badge {
+  display: none;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-family: var(--ui-font);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  vertical-align: middle;
+}
+
+.code-table:not(.diff-hidden) .code-row.is-folded .fold-diff-badge {
+  display: inline;
+}
+
+.fold-diff-badge.is-add {
+  background: rgba(34, 197, 94, 0.16);
+  border: 1px solid rgba(22, 163, 74, 0.45);
+  color: #15803d;
+}
+
+.fold-diff-badge.is-mod {
+  background: rgba(59, 130, 246, 0.15);
+  border: 1px solid rgba(37, 99, 235, 0.45);
+  color: #1d4ed8;
+}
+
+.theme-dark .fold-diff-badge.is-add {
+  background: rgba(34, 197, 94, 0.2);
+  border-color: rgba(74, 222, 128, 0.45);
+  color: #86efac;
+}
+
+.theme-dark .fold-diff-badge.is-mod {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #93c5fd;
+}
+
+.fold-diff-badge:hover {
+  filter: brightness(0.92);
+}
+
+.theme-dark .fold-diff-badge:hover {
+  filter: brightness(1.15);
+}
+
+.code-table:not(.diff-hidden) .code-row.is-folded.diff-folded-add:not(.diff-add):not(.diff-mod) {
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.code-table:not(.diff-hidden) .code-row.is-folded.diff-folded-add:not(.diff-add):not(.diff-mod) .line-num {
+  box-shadow: inset 3px 0 0 #16a34a;
+}
+
+.theme-dark .code-table:not(.diff-hidden) .code-row.is-folded.diff-folded-add:not(.diff-add):not(.diff-mod) {
+  background: rgba(34, 197, 94, 0.11);
+}
+
+.theme-dark .code-table:not(.diff-hidden) .code-row.is-folded.diff-folded-add:not(.diff-add):not(.diff-mod) .line-num {
+  box-shadow: inset 3px 0 0 #4ade80;
+}
+
+.code-table:not(.diff-hidden) .code-row.is-folded.diff-folded-mod:not(.diff-add):not(.diff-mod) {
+  background: rgba(59, 130, 246, 0.08);
+}
+
+.code-table:not(.diff-hidden) .code-row.is-folded.diff-folded-mod:not(.diff-add):not(.diff-mod) .line-num {
+  box-shadow: inset 3px 0 0 #2563eb;
+}
+
+.theme-dark .code-table:not(.diff-hidden) .code-row.is-folded.diff-folded-mod:not(.diff-add):not(.diff-mod) {
+  background: rgba(59, 130, 246, 0.12);
+}
+
+.theme-dark .code-table:not(.diff-hidden) .code-row.is-folded.diff-folded-mod:not(.diff-add):not(.diff-mod) .line-num {
+  box-shadow: inset 3px 0 0 #60a5fa;
 }
 
 .line-code {
