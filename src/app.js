@@ -16,7 +16,7 @@ const state = {
   prefs: {
     theme: 'configurator',
     highlightQueries: true,
-    fontFamily: 'courier',
+    fontFamily: 'consolas',
     fontSize: 13,
     lineHeight: 1.25,
     foldCommentsOnOpen: true,
@@ -31,9 +31,14 @@ const state = {
   selectedFolder: '',
   dirListing: null,
   quickFiles: [],
+  quickTotal: 0,
+  quickTruncated: false,
+  chatFilterActive: false,
+  sideServerFiltered: false,
   fromChat: false,
   surfaceMode: 'panel',
   highlightedFiles: new Map(),
+  fileStatuses: new Map(),
   batchTitle: '',
   file: null,
   outline: [],
@@ -65,8 +70,8 @@ const el = {
   modeBadge: document.getElementById('modeBadge'),
   btnSidebar: document.getElementById('btnSidebar'),
   themeSelect: document.getElementById('themeSelect'),
-  btnQueries: document.getElementById('btnQueries'),
-  btnWrap: document.getElementById('btnWrap'),
+  chkQueries: document.getElementById('chkQueries'),
+  chkWrap: document.getElementById('chkWrap'),
   btnFontMinus: document.getElementById('btnFontMinus'),
   btnFontPlus: document.getElementById('btnFontPlus'),
   btnSearch: document.getElementById('btnSearch'),
@@ -91,6 +96,10 @@ const el = {
   sidebarResizer: document.getElementById('sidebarResizer'),
   sideTabs: Array.from(document.querySelectorAll('.side-tab')),
   sideFilter: document.getElementById('sideFilter'),
+  btnSideFilterClear: document.getElementById('btnSideFilterClear'),
+  chatFilterBar: document.getElementById('chatFilterBar'),
+  chatFilterText: document.getElementById('chatFilterText'),
+  btnClearChatFilter: document.getElementById('btnClearChatFilter'),
   sideList: document.getElementById('sideList'),
   fileTitle: document.getElementById('fileTitle'),
   fileMeta: document.getElementById('fileMeta'),
@@ -105,6 +114,7 @@ const el = {
   btnCompareOnlyChanges: document.getElementById('btnCompareOnlyChanges'),
   searchBar: document.getElementById('searchBar'),
   searchInput: document.getElementById('searchInput'),
+  btnSearchInputClear: document.getElementById('btnSearchInputClear'),
   btnSearchPrev: document.getElementById('btnSearchPrev'),
   btnSearchNext: document.getElementById('btnSearchNext'),
   btnSearchClose: document.getElementById('btnSearchClose'),
@@ -123,7 +133,7 @@ const el = {
   statusRight: document.getElementById('statusRight'),
 };
 
-const app = new App({ name: '1C BSL Viewer', version: '1.2.0' }, {});
+const app = new App({ name: '1C BSL Viewer', version: '1.2.1' }, {});
 
 function setStatus(msg) {
   el.statusLeft.textContent = msg;
@@ -133,13 +143,13 @@ function applyPrefsToDom() {
   document.body.classList.remove('theme-configurator', 'theme-dark');
   document.body.classList.add(state.prefs.theme === 'dark' ? 'theme-dark' : 'theme-configurator');
   el.themeSelect.value = state.prefs.theme === 'dark' ? 'dark' : 'configurator';
-  el.btnQueries.classList.toggle('active', Boolean(state.prefs.highlightQueries));
-  el.btnWrap.classList.toggle('active', Boolean(state.prefs.wordWrap));
+  if (el.chkQueries) el.chkQueries.checked = Boolean(state.prefs.highlightQueries);
+  if (el.chkWrap) el.chkWrap.checked = Boolean(state.prefs.wordWrap);
   el.codeScroll.classList.toggle('word-wrap', Boolean(state.prefs.wordWrap));
   const showDiff = state.prefs.showDiff !== false;
   if (el.btnDiff) el.btnDiff.classList.toggle('active', showDiff);
   if (el.codeTable) el.codeTable.classList.toggle('diff-hidden', !showDiff);
-  const fontKey = FONT_FAMILY_MAP[state.prefs.fontFamily] ? state.prefs.fontFamily : 'courier';
+  const fontKey = FONT_FAMILY_MAP[state.prefs.fontFamily] ? state.prefs.fontFamily : 'consolas';
   const fontSize = state.prefs.fontSize || 13;
   const lineHeight = Number(state.prefs.lineHeight) || 1.25;
   document.documentElement.style.setProperty('--code-font', FONT_FAMILY_MAP[fontKey]);
@@ -264,7 +274,42 @@ function renderModeBadge() {
   }
 }
 
+function renderChatFilterBar() {
+  if (!el.chatFilterBar) return;
+  const show = Boolean(state.chatFilterActive && state.activeTab === 'quick');
+  el.chatFilterBar.classList.toggle('hidden', !show);
+  if (show && el.chatFilterText) {
+    const cnt = state.highlightedFiles.size || (state.quickFiles ? state.quickFiles.length : 0);
+    el.chatFilterText.textContent = `Отбор из чата (${cnt})`;
+  }
+}
+
+function recordFileStatuses(list) {
+  if (!Array.isArray(list)) return;
+  for (const item of list) {
+    if (item && item.path && item.changeStatus) {
+      state.fileStatuses.set(item.path.toLowerCase(), item.changeStatus);
+    }
+  }
+}
+
+function renderStatusBadgeHtml(filePath) {
+  const st = state.fileStatuses.get(String(filePath || '').toLowerCase()) || 'none';
+  if (st === 'new' || st === 'new_session') {
+    const title =
+      st === 'new_session'
+        ? 'Новый модуль (есть правки за текущую сессию)'
+        : 'Новый модуль (отсутствует в эталоне)';
+    return { cls: ' is-new', html: `<span class="new-badge" title="${title}">нов.</span>` };
+  }
+  if (st === 'changed') {
+    return { cls: ' is-changed', html: '<span class="changed-badge" title="Есть изменения относительно эталона">изм.</span>' };
+  }
+  return { cls: '', html: '' };
+}
+
 function renderSideList() {
+  renderChatFilterBar();
   const filter = (el.sideFilter.value || '').trim().toLowerCase();
   el.sideList.innerHTML = '';
 
@@ -279,26 +324,37 @@ function renderSideList() {
       el.sideList.innerHTML = '<div class="empty-state">Нет .bsl файлов в текущей папке</div>';
       return;
     }
-    // Подсвеченные (измененные из чата) модули поднимаем в начало списка, сохраняя порядок внутри групп
+    // Файлы из чата и измененные/новые модули поднимаем в начало списка
     const sorted = [...items].sort((a, b) => {
-      const ha = state.highlightedFiles.has(a.path.toLowerCase()) ? 0 : 1;
-      const hb = state.highlightedFiles.has(b.path.toLowerCase()) ? 0 : 1;
-      return ha - hb;
+      const la = a.path.toLowerCase();
+      const lb = b.path.toLowerCase();
+      const sa = state.highlightedFiles.has(la) ? 0 : (state.fileStatuses.get(la) && state.fileStatuses.get(la) !== 'none' ? 1 : 2);
+      const sb = state.highlightedFiles.has(lb) ? 0 : (state.fileStatuses.get(lb) && state.fileStatuses.get(lb) !== 'none' ? 1 : 2);
+      return sa - sb;
     });
     for (const f of sorted) {
       const hl = state.highlightedFiles.get(f.path.toLowerCase()) || null;
+      const badge = renderStatusBadgeHtml(f.path);
       const isActive = Boolean(state.file && state.file.filePath.toLowerCase() === f.path.toLowerCase());
       const div = document.createElement('div');
-      div.className = 'list-item' + (hl ? ' is-changed' : '') + (isActive ? ' active' : '');
+      div.className = 'list-item' + badge.cls + (isActive ? ' active' : '');
       div.title = f.path;
       const titleText = f.moduleTitle || f.name;
       const subText = f.objectTitle || f.relPath;
       div.innerHTML =
         `<span class="item-icon icon-bsl">1С</span><span>${escapeText(titleText)}${
           subText && subText !== titleText ? `<span class="item-sub">${escapeText(subText)}</span>` : ''
-        }</span>` + (hl ? '<span class="changed-badge" title="Передан из чата">изм.</span>' : '');
+        }</span>` + badge.html;
       div.addEventListener('click', () => openFile(f.path, hl?.line || null));
       el.sideList.appendChild(div);
+    }
+    if (!state.chatFilterActive && state.quickTruncated) {
+      const totalLabel = state.quickTotal > state.quickFiles.length ? state.quickTotal : `${state.quickFiles.length}+`;
+      const more = document.createElement('div');
+      more.className = 'load-more-bar';
+      more.textContent = `Файлов: ${totalLabel} (показано ${state.quickFiles.length}) - Показать все`;
+      more.addEventListener('click', () => loadAllQuickFiles());
+      el.sideList.appendChild(more);
     }
     return;
   }
@@ -356,20 +412,29 @@ function renderSideList() {
     }
     for (const ent of entries) {
       const hl = ent.type === 'file' ? state.highlightedFiles.get(ent.path.toLowerCase()) || null : null;
+      const badge = ent.type === 'file' ? renderStatusBadgeHtml(ent.path) : { cls: '', html: '' };
       const isActive = Boolean(state.file && state.file.filePath.toLowerCase() === ent.path.toLowerCase());
       const div = document.createElement('div');
-      div.className = 'list-item' + (hl ? ' is-changed' : '') + (isActive ? ' active' : '');
+      div.className = 'list-item' + badge.cls + (isActive ? ' active' : '');
       div.title = ent.path;
       const iconCls = ent.type === 'dir' ? 'icon-dir' : 'icon-bsl';
       const iconTxt = ent.type === 'dir' ? '[]' : '1С';
       div.innerHTML =
         `<span class="item-icon ${iconCls}">${iconTxt}</span><span>${escapeText(ent.name)}</span>` +
-        (hl ? '<span class="changed-badge" title="Передан из чата">изм.</span>' : '');
+        badge.html;
       div.addEventListener('click', () => {
         if (ent.type === 'dir') openDirectory(ent.path);
         else openFile(ent.path, hl?.line || null);
       });
       el.sideList.appendChild(div);
+    }
+    if (state.dirListing.truncated) {
+      const totalLabel = state.dirListing.totalEntries || `${state.dirListing.entries.length}+`;
+      const more = document.createElement('div');
+      more.className = 'load-more-bar';
+      more.textContent = `Элементов: ${totalLabel} (показано ${state.dirListing.entries.length}) - Показать все`;
+      more.addEventListener('click', () => loadAllDirEntries());
+      el.sideList.appendChild(more);
     }
   }
 }
@@ -428,8 +493,10 @@ function renderCode() {
   state.origActiveLine = null;
   if (el.compareView) {
     el.compareView.classList.add('hidden');
+    el.compareView.classList.remove('compare-side', 'compare-side-split');
     el.compareView.innerHTML = '';
   }
+  if (el.codeScroll) el.codeScroll.classList.remove('compare-split-host');
   if (el.compareSeg) el.compareSeg.classList.add('hidden');
   if (el.btnCompareOnlyChanges) el.btnCompareOnlyChanges.classList.add('hidden');
   if (el.btnCompare) el.btnCompare.classList.remove('active');
@@ -441,13 +508,7 @@ function renderCode() {
   const hasBase = Boolean(diff.hasBase || availableBases.length > 0);
   const showBaseSelect = availableBases.length > 1;
 
-  if (el.btnCompareOnlyChanges) {
-  el.btnCompareOnlyChanges.addEventListener('click', () => {
-    setCompareContextCollapsed(!state.compareOnlyChanges);
-  });
-}
-
-if (el.diffBaseSelect) {
+  if (el.diffBaseSelect) {
     el.diffBaseSelect.innerHTML = '';
     if (showBaseSelect) {
       for (const b of availableBases) {
@@ -471,6 +532,14 @@ if (el.diffBaseSelect) {
   const diffModSet = new Set(diff.modified || []);
   const diffDelSet = new Set(diff.deletedAfter || []);
   const diffTotal = diffAddSet.size + diffModSet.size + diffDelSet.size;
+  // Синхронизируем реальный статус открытого файла для значка в боковой панели
+  if (f.filePath) {
+    let liveStatus = 'none';
+    if (diff.source === 'new') liveStatus = 'new';
+    else if (diff.source === 'new_session') liveStatus = 'new_session';
+    else if (diffTotal > 0) liveStatus = 'changed';
+    state.fileStatuses.set(f.filePath.toLowerCase(), liveStatus);
+  }
   // Собираем начала блоков изменений для быстрого перехода кнопками вверх/вниз
   const changedLines = Array.from(new Set([...diffAddSet, ...diffModSet, ...diffDelSet])).sort((a, b) => a - b);
   state.diffHunks = [];
@@ -539,64 +608,60 @@ if (el.diffBaseSelect) {
     }
   }
 
-  const frag = document.createDocumentFragment();
-  for (let i = 0; i < htmlLines.length; i++) {
+  // Вычисляем маску скрытых строк заранее, чтобы отрендерить таблицу одним проходом (1 reflow вместо 2)
+  const totalLines = htmlLines.length;
+  const hiddenMask = new Uint8Array(totalLines + 1);
+  for (const startLine of state.foldedLines) {
+    const item = state.foldMap.get(startLine);
+    if (!item) continue;
+    const end = Math.min(item.endLine, totalLines);
+    for (let ln = item.line + 1; ln <= end; ln++) {
+      hiddenMask[ln] = 1;
+    }
+  }
+
+  const rowParts = new Array(totalLines);
+  for (let i = 0; i < totalLines; i++) {
     const lineNum = i + 1;
     const foldItem = state.foldMap.get(lineNum) || null;
-    const tr = document.createElement('tr');
+    const isHidden = hiddenMask[lineNum] === 1;
+    const isFolded = foldItem ? state.foldedLines.has(lineNum) : false;
     const diffCls =
       (diffAddSet.has(lineNum) ? ' diff-add' : diffModSet.has(lineNum) ? ' diff-mod' : '') +
       (diffDelSet.has(lineNum) ? ' diff-del' : '');
-    tr.className = 'code-row' + (state.activeLine === lineNum ? ' active-line' : '') + diffCls;
-    tr.dataset.line = String(lineNum);
+    const rowCls =
+      'code-row' +
+      (state.activeLine === lineNum ? ' active-line' : '') +
+      diffCls +
+      (isHidden ? ' folded-hidden' : '') +
+      (isFolded ? ' is-folded' : '');
 
-    const tdNum = document.createElement('td');
-    tdNum.className = 'line-num';
-    tdNum.textContent = String(lineNum);
-    tdNum.addEventListener('click', () => setActiveLine(lineNum));
-
-    const tdFold = document.createElement('td');
-    tdFold.className = 'line-fold';
+    let foldCell = '';
+    let ellipsisHtml = '';
     if (foldItem) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'fold-btn';
-      btn.dataset.foldLine = String(lineNum);
-      btn.textContent = '-';
-      btn.title = 'Свернуть (Ctrl+Num-)';
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        toggleFold(lineNum);
-      });
-      tdFold.appendChild(btn);
-    }
-
-    const tdCode = document.createElement('td');
-    tdCode.className = 'line-code';
-    tdCode.innerHTML = htmlLines[i] || ' ';
-    if (foldItem) {
+      const btnCls = isFolded ? 'fold-btn collapsed' : 'fold-btn';
+      const btnTxt = isFolded ? '+' : '-';
+      const btnTitle = isFolded ? 'Развернуть (Ctrl+Num+)' : 'Свернуть (Ctrl+Num-)';
+      foldCell = `<button type="button" class="${btnCls}" data-fold-line="${lineNum}" title="${btnTitle}">${btnTxt}</button>`;
       const hiddenCount = foldItem.endLine - foldItem.line;
-      const badge = document.createElement('span');
-      badge.className = 'fold-ellipsis';
-      badge.textContent = `... (${hiddenCount} стр.)`;
-      badge.title = 'Развернуть (Ctrl+Num+)';
-      badge.addEventListener('click', (e) => {
-        e.stopPropagation();
-        expandBlock(lineNum);
-      });
-      tdCode.appendChild(badge);
+      ellipsisHtml = `<span class="fold-ellipsis" data-expand-line="${lineNum}" title="Развернуть (Ctrl+Num+)">... (${hiddenCount} стр.)</span>`;
     }
-    tdCode.addEventListener('click', () => setActiveLine(lineNum));
 
-    tr.appendChild(tdNum);
-    tr.appendChild(tdFold);
-    tr.appendChild(tdCode);
-    frag.appendChild(tr);
+    rowParts[i] =
+      `<tr class="${rowCls}" data-line="${lineNum}">` +
+      `<td class="line-num">${lineNum}</td>` +
+      `<td class="line-fold">${foldCell}</td>` +
+      `<td class="line-code">${htmlLines[i] || ' '}${ellipsisHtml}</td>` +
+      '</tr>';
   }
 
-  el.codeBody.innerHTML = '';
-  el.codeBody.appendChild(frag);
-  applyFolds();
+  el.codeBody.innerHTML = rowParts.join('');
+  const allRows = el.codeBody.rows;
+  const visibleRows = [];
+  for (let i = 0; i < allRows.length; i++) {
+    if (hiddenMask[i + 1] !== 1) visibleRows.push(allRows[i]);
+  }
+  state.visibleRows = visibleRows;
   el.emptyState.style.display = 'none';
   el.codeTable.style.display = 'table';
   el.codeScroll.scrollTop = 0;
@@ -881,20 +946,29 @@ function expandAll() {
   setStatus('Развернуты все области, методы и комментарии');
 }
 
-function setActiveLine(lineNum, scrollOutlineIntoView = true) {
+function setActiveLine(lineNum, scrollOutlineIntoView = true, isTarget = false) {
   outlineLockedByClick = true;
   const prev = el.codeBody.querySelector('.code-row.active-line');
   if (prev) prev.classList.remove('active-line');
+  const prevTarget = el.codeBody.querySelector('.code-row.target-line');
+  if (prevTarget) prevTarget.classList.remove('target-line');
   state.activeLine = lineNum;
   const row = el.codeBody.querySelector(`.code-row[data-line="${lineNum}"]`);
-  if (row) row.classList.add('active-line');
+  if (row) {
+    row.classList.add('active-line');
+    if (isTarget) {
+      // Принудительный перезапуск анимации подсветки целевой строки
+      void row.offsetWidth;
+      row.classList.add('target-line');
+    }
+  }
   updateActiveOutlineForLine(lineNum, scrollOutlineIntoView);
 }
 
 function scrollToLine(lineNum, options = {}) {
-  const { align = 'center', fromOutline = false } = options;
+  const { align = 'center', fromOutline = false, isTarget = false } = options;
   unfoldAncestorsOfLine(lineNum);
-  setActiveLine(lineNum, !fromOutline);
+  setActiveLine(lineNum, !fromOutline, isTarget);
   const row = el.codeBody.querySelector(`.code-row[data-line="${lineNum}"]`);
   if (!row) return;
   if (align === 'top') {
@@ -1124,28 +1198,71 @@ async function openFile(filePath, targetLine = null, baseId = '', restoreCompare
     if (restoreCompareMode && restoreCompareMode !== 'off' && state.file?.diff?.hasBase) {
       await enterCompareMode(restoreCompareMode);
     } else {
-      if (targetLine) scrollToLine(targetLine);
-      setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}`);
+      if (targetLine) scrollToLine(targetLine, { align: 'center', isTarget: true });
+      setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}${targetLine ? ` (стр. ${targetLine})` : ''}`);
     }
   } catch (err) {
     setStatus(`Ошибка: ${err.message}`);
   }
 }
 
+function getCurrentViewLine() {
+  if (state.compareMode === 'off') {
+    if (state.activeLine && el.codeScroll) {
+      const row = el.codeBody.querySelector(`.code-row[data-line="${state.activeLine}"]`);
+      if (row && !row.classList.contains('folded-hidden')) {
+        const sr = el.codeScroll.getBoundingClientRect();
+        const rr = row.getBoundingClientRect();
+        if (rr.bottom >= sr.top && rr.top <= sr.bottom) {
+          return state.activeLine;
+        }
+      }
+    }
+    return getTopVisibleLine();
+  }
+  const container =
+    el.compareView.querySelector('.cmp-pane-right') || el.codeScroll;
+  if (!container) return state.activeLine || 1;
+  const topEdge = container.getBoundingClientRect().top + 36;
+  const scope = el.compareView.querySelector('.cmp-pane-right') || el.compareView;
+  const nodes = scope.querySelectorAll('[data-cmp-line]:not(.cmp-hidden):not(.folded-hidden)');
+  let best = 1;
+  for (const node of nodes) {
+    const ln = Number(node.dataset.cmpLine) || 1;
+    best = ln;
+    if (node.getBoundingClientRect().top >= topEdge) {
+      return ln;
+    }
+  }
+  return best;
+}
+
 function exitCompareMode() {
+  const anchorLine = getCurrentViewLine();
   state.compareMode = 'off';
   state.compareHunkRows = [];
   state.compareHunkIndex = -1;
   state.origFoldMap = new Map();
   state.origFoldedLines = new Set();
   state.origActiveLine = null;
-  if (el.compareView) el.compareView.classList.add('hidden');
+  if (el.compareView) {
+    el.compareView.classList.add('hidden');
+    el.compareView.classList.remove('compare-side', 'compare-side-split');
+  }
+  if (el.codeScroll) el.codeScroll.classList.remove('compare-split-host');
   if (el.compareSeg) el.compareSeg.classList.add('hidden');
   if (el.btnCompareOnlyChanges) el.btnCompareOnlyChanges.classList.add('hidden');
   if (el.btnCompare) el.btnCompare.classList.remove('active');
   if (el.codeTable && state.file) el.codeTable.style.display = 'table';
   if (el.diffNav) el.diffNav.classList.toggle('hidden', state.diffHunks.length === 0);
   if (state.file) {
+    if (anchorLine > 1) {
+      const row = el.codeBody.querySelector(`.code-row[data-line="${anchorLine}"]`);
+      if (row) {
+        unfoldAncestorsOfLine(anchorLine);
+        row.scrollIntoView({ block: 'center', behavior: 'auto' });
+      }
+    }
     setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}`);
   }
 }
@@ -1244,18 +1361,12 @@ function expandOrigAll() {
 }
 
 function setCompareContextCollapsed(collapsed) {
+  const anchorLine = getCurrentViewLine();
   state.compareOnlyChanges = Boolean(collapsed);
   if (el.btnCompareOnlyChanges) {
     el.btnCompareOnlyChanges.classList.toggle('active', state.compareOnlyChanges);
   }
-  const expanders = el.compareView.querySelectorAll('.cmp-ctx-expander');
-  for (const exp of expanders) {
-    exp.classList.toggle('cmp-hidden', !state.compareOnlyChanges);
-  }
-  const ctxRows = el.compareView.querySelectorAll('[data-ctx-group]');
-  for (const r of ctxRows) {
-    r.classList.toggle('cmp-hidden', state.compareOnlyChanges);
-  }
+  renderCompareView(anchorLine);
   setStatus(
     state.compareOnlyChanges
       ? 'Свернуты неизмененные участки (оставлен контекст 4 строки)'
@@ -1263,8 +1374,9 @@ function setCompareContextCollapsed(collapsed) {
   );
 }
 
-function renderCompareView(scrollToFirstHunk = false) {
+function renderCompareView(anchorLineInput = 0) {
   if (!state.file || !state.compareData || state.compareMode === 'off') return;
+  const anchorLine = Number(anchorLineInput) || 0;
   const mode = state.compareMode;
   const cmp = state.compareData;
   const hlOpts = { highlightQueries: state.prefs.highlightQueries };
@@ -1272,7 +1384,10 @@ function renderCompareView(scrollToFirstHunk = false) {
   const oldHtml = highlightBslLines(oldText, hlOpts).htmlLines;
   const newHtml = highlightBslLines(state.file.content || '', hlOpts).htmlLines;
 
-  el.compareView.classList.toggle('compare-side', mode === 'side');
+  const isSideUnwrapped = mode === 'side' && !state.prefs.wordWrap;
+  el.compareView.classList.toggle('compare-side', mode === 'side' && !isSideUnwrapped);
+  el.compareView.classList.toggle('compare-side-split', isSideUnwrapped);
+  if (el.codeScroll) el.codeScroll.classList.toggle('compare-split-host', isSideUnwrapped);
   el.compareView.innerHTML = '';
   const frag = document.createDocumentFragment();
   const hunkRows = [];
@@ -1286,16 +1401,145 @@ function renderCompareView(scrollToFirstHunk = false) {
     return div;
   };
 
-  const makeExpanderRow = (groupId, hiddenCount, startLine, endLine) => {
+  const methodsOnly = (state.outline || []).filter((it) => it.kind === 'proc' || it.kind === 'func');
+  const findMethodCovering = (ln) => {
+    for (const m of methodsOnly) {
+      if (m.line <= ln && ln <= m.endLine) return m;
+    }
+    return null;
+  };
+
+  // Состояние каждого свернутого промежутка (позволяет дораскрывать до конца/начала метода или целиком)
+  const ctxGroups = new Map();
+
+  const updateExpanderContent = (groupId) => {
+    const g = ctxGroups.get(groupId);
+    if (!g) return;
+    const expanders = el.compareView.querySelectorAll(`[data-ctx-expander="${groupId}"]`);
+    const rem = g.curEndIdx - g.curStartIdx + 1;
+    if (rem <= 0) {
+      for (const ex of expanders) ex.classList.add('cmp-hidden');
+      return;
+    }
+    const newStart = g.baseNewStart + g.curStartIdx;
+    const newEnd = g.baseNewStart + g.curEndIdx;
+    const topMethod = findMethodCovering(newStart);
+    const botMethod = findMethodCovering(newEnd);
+    const canExpandDownToMethodEnd = Boolean(topMethod && topMethod.endLine < newEnd);
+    const canExpandUpToMethodStart = Boolean(botMethod && botMethod.line > newStart);
+    const downCount = canExpandDownToMethodEnd ? topMethod.endLine - newStart + 1 : 0;
+    const upCount = canExpandUpToMethodStart ? newEnd - botMethod.line + 1 : 0;
+    const sameMethodInside = Boolean(topMethod && botMethod && topMethod === botMethod);
+
+    for (const ex of expanders) {
+      ex.innerHTML = '';
+      ex.dataset.cmpLine = String(newEnd);
+
+      if (canExpandDownToMethodEnd) {
+        const bDown = document.createElement('button');
+        bDown.type = 'button';
+        bDown.className = 'cmp-exp-btn cmp-exp-method';
+        bDown.textContent = `↓ До конца ${topMethod.name} (+${downCount})`;
+        bDown.title = `Показать строки ${newStart}..${topMethod.endLine} до конца метода ${topMethod.name}`;
+        bDown.addEventListener('click', (e) => {
+          e.stopPropagation();
+          expandContextTop(groupId, downCount);
+        });
+        ex.appendChild(bDown);
+      }
+
+      const bAll = document.createElement('button');
+      bAll.type = 'button';
+      bAll.className = 'cmp-exp-btn';
+      bAll.textContent = sameMethodInside
+        ? `... Показать ${rem} стр. внутри ${topMethod.name} (${newStart}..${newEnd})`
+        : `... Показать все ${rem} стр. (${newStart}..${newEnd})`;
+      bAll.title = `Раскрыть все ${rem} неизмененных строк`;
+      bAll.addEventListener('click', (e) => {
+        e.stopPropagation();
+        expandContextAll(groupId);
+      });
+      ex.appendChild(bAll);
+
+      if (canExpandUpToMethodStart) {
+        const bUp = document.createElement('button');
+        bUp.type = 'button';
+        bUp.className = 'cmp-exp-btn cmp-exp-method';
+        bUp.textContent = `↑ До начала ${botMethod.name} (+${upCount})`;
+        bUp.title = `Показать строки ${botMethod.line}..${newEnd} до начала метода ${botMethod.name}`;
+        bUp.addEventListener('click', (e) => {
+          e.stopPropagation();
+          expandContextBottom(groupId, upCount);
+        });
+        ex.appendChild(bUp);
+      }
+    }
+  };
+
+  const expandContextTop = (groupId, count) => {
+    const g = ctxGroups.get(groupId);
+    if (!g || count <= 0) return;
+    const fromIdx = g.curStartIdx;
+    const toIdx = Math.min(g.curEndIdx, fromIdx + count - 1);
+    const scopes = isSideUnwrapped
+      ? [el.compareView.querySelector('.cmp-pane-left .cmp-pane-inner'), el.compareView.querySelector('.cmp-pane-right .cmp-pane-inner')].filter(Boolean)
+      : [el.compareView];
+    for (const sc of scopes) {
+      let lastShown = null;
+      const rows = sc.querySelectorAll(`[data-ctx-group="${groupId}"]`);
+      for (const r of rows) {
+        const idx = Number(r.dataset.ctxIdx);
+        if (idx >= fromIdx && idx <= toIdx) {
+          r.classList.remove('cmp-hidden');
+          lastShown = r;
+        }
+      }
+      const exp = sc.querySelector(`[data-ctx-expander="${groupId}"]`);
+      if (exp && lastShown) {
+        lastShown.after(exp);
+      }
+    }
+    g.curStartIdx = toIdx + 1;
+    updateExpanderContent(groupId);
+  };
+
+  const expandContextBottom = (groupId, count) => {
+    const g = ctxGroups.get(groupId);
+    if (!g || count <= 0) return;
+    const toIdx = g.curEndIdx;
+    const fromIdx = Math.max(g.curStartIdx, toIdx - count + 1);
+    const rows = el.compareView.querySelectorAll(`[data-ctx-group="${groupId}"]`);
+    for (const r of rows) {
+      const idx = Number(r.dataset.ctxIdx);
+      if (idx >= fromIdx && idx <= toIdx) {
+        r.classList.remove('cmp-hidden');
+      }
+    }
+    g.curEndIdx = fromIdx - 1;
+    updateExpanderContent(groupId);
+  };
+
+  const expandContextAll = (groupId) => {
+    const g = ctxGroups.get(groupId);
+    if (!g) return;
+    const rows = el.compareView.querySelectorAll(`[data-ctx-group="${groupId}"]`);
+    for (const r of rows) r.classList.remove('cmp-hidden');
+    g.curStartIdx = g.curEndIdx + 1;
+    updateExpanderContent(groupId);
+  };
+
+  const makeExpanderRow = (groupId, hiddenCount, newStartLine, newEndLine) => {
+    if (!ctxGroups.has(groupId)) {
+      ctxGroups.set(groupId, {
+        curStartIdx: 0,
+        curEndIdx: hiddenCount - 1,
+        baseNewStart: newStartLine,
+      });
+    }
     const div = document.createElement('div');
     div.className = 'cmp-ctx-expander' + (state.compareOnlyChanges ? '' : ' cmp-hidden');
     div.dataset.ctxExpander = String(groupId);
-    div.textContent = `... Показать ${hiddenCount} неизмененных строк (стр. ${startLine}..${endLine})`;
-    div.addEventListener('click', () => {
-      div.classList.add('cmp-hidden');
-      const hiddenRows = el.compareView.querySelectorAll(`[data-ctx-group="${groupId}"]`);
-      for (const hr of hiddenRows) hr.classList.remove('cmp-hidden');
-    });
+    div.dataset.cmpLine = String(newEndLine);
     return div;
   };
 
@@ -1334,6 +1578,7 @@ function renderCompareView(scrollToFirstHunk = false) {
       const row = document.createElement('div');
       row.className = 'cmp-row cmp-row-orig orig-row';
       row.dataset.origLine = String(ln);
+      row.dataset.cmpLine = String(ln);
 
       const cellNum = mkCell('cmp-num', String(ln));
       cellNum.addEventListener('click', () => setOrigActiveLine(ln));
@@ -1379,11 +1624,13 @@ function renderCompareView(scrollToFirstHunk = false) {
     head.textContent = `Сравнение (встроенно): ${cmp.baseLabel || 'эталон'} -> текущая версия`;
     frag.appendChild(head);
 
-    const makeInlineEqRow = (oLn, nLn, ctxGroup = 0) => {
+    const makeInlineEqRow = (oLn, nLn, ctxGroup = 0, ctxIdx = -1) => {
       const row = document.createElement('div');
       row.className = 'cmp-row cmp-row-inline';
+      row.dataset.cmpLine = String(nLn);
       if (ctxGroup) {
         row.dataset.ctxGroup = String(ctxGroup);
+        row.dataset.ctxIdx = String(ctxIdx);
         if (state.compareOnlyChanges) row.classList.add('cmp-hidden');
       }
       row.appendChild(mkCell('cmp-num', String(oLn)));
@@ -1408,7 +1655,7 @@ function renderCompareView(scrollToFirstHunk = false) {
             makeExpanderRow(grp, midCnt, nStart + keepTop, nStart + keepTop + midCnt - 1)
           );
           for (let k = keepTop; k < keepTop + midCnt; k++) {
-            frag.appendChild(makeInlineEqRow(oStart + k, nStart + k, grp));
+            frag.appendChild(makeInlineEqRow(oStart + k, nStart + k, grp, k - keepTop));
           }
           for (let k = nCnt - keepBot; k < nCnt; k++) {
             frag.appendChild(makeInlineEqRow(oStart + k, nStart + k));
@@ -1423,6 +1670,7 @@ function renderCompareView(scrollToFirstHunk = false) {
         for (let k = 0; k < oCnt; k++) {
           const row = document.createElement('div');
           row.className = 'cmp-row cmp-row-inline cmp-del';
+          row.dataset.cmpLine = String(nStart);
           row.appendChild(mkCell('cmp-num', String(oStart + k)));
           row.appendChild(mkCell('cmp-num', ''));
           row.appendChild(mkCell('cmp-sign', '-'));
@@ -1433,6 +1681,7 @@ function renderCompareView(scrollToFirstHunk = false) {
         for (let k = 0; k < nCnt; k++) {
           const row = document.createElement('div');
           row.className = 'cmp-row cmp-row-inline cmp-ins';
+          row.dataset.cmpLine = String(nStart + k);
           row.appendChild(mkCell('cmp-num', ''));
           row.appendChild(mkCell('cmp-num', String(nStart + k)));
           row.appendChild(mkCell('cmp-sign', '+'));
@@ -1443,6 +1692,103 @@ function renderCompareView(scrollToFirstHunk = false) {
         if (firstRow) hunkRows.push(firstRow);
       }
     }
+  } else if (mode === 'side' && isSideUnwrapped) {
+    // Без переноса: две независимые панели с синхронной вертикальной и горизонтальной прокруткой
+    const paneLeft = document.createElement('div');
+    paneLeft.className = 'cmp-pane cmp-pane-left';
+    const innerLeft = document.createElement('div');
+    innerLeft.className = 'cmp-pane-inner';
+    const headL = document.createElement('div');
+    headL.className = 'cmp-head';
+    headL.textContent = `Было: ${cmp.baseLabel || 'эталон'}`;
+    innerLeft.appendChild(headL);
+
+    const paneRight = document.createElement('div');
+    paneRight.className = 'cmp-pane cmp-pane-right cmp-sep';
+    const innerRight = document.createElement('div');
+    innerRight.className = 'cmp-pane-inner';
+    const headR = document.createElement('div');
+    headR.className = 'cmp-head';
+    headR.textContent = 'Стало: текущая версия';
+    innerRight.appendChild(headR);
+
+    const makePaneRow = (numText, codeHtml, rowExtraCls, cellCls, ctxGroup = 0, cmpLine = 0, ctxIdx = -1) => {
+      const row = document.createElement('div');
+      row.className = 'cmp-row cmp-row-pane' + rowExtraCls;
+      if (cmpLine) row.dataset.cmpLine = String(cmpLine);
+      if (ctxGroup) {
+        row.dataset.ctxGroup = String(ctxGroup);
+        row.dataset.ctxIdx = String(ctxIdx);
+        if (state.compareOnlyChanges) row.classList.add('cmp-hidden');
+      }
+      row.appendChild(mkCell('cmp-num' + cellCls, numText));
+      row.appendChild(mkCell('cmp-code' + cellCls, codeHtml, true));
+      return row;
+    };
+
+    for (let hIdx = 0; hIdx < hunks.length; hIdx++) {
+      const [type, oStart, oCnt, nStart, nCnt] = hunks[hIdx];
+      if (type === 'eq') {
+        const keepTop = !hasChanges || hIdx === 0 ? 0 : CTX_LINES;
+        const keepBot = !hasChanges || hIdx === hunks.length - 1 ? 0 : CTX_LINES;
+        const midCnt = hasChanges ? nCnt - keepTop - keepBot : 0;
+        const pushEqPair = (k, grp = 0, ctxIdx = -1) => {
+          innerLeft.appendChild(makePaneRow(String(oStart + k), oldHtml[oStart + k - 1], '', '', grp, 0, ctxIdx));
+          innerRight.appendChild(makePaneRow(String(nStart + k), newHtml[nStart + k - 1], '', '', grp, nStart + k, ctxIdx));
+        };
+        if (midCnt >= MIN_COLLAPSE) {
+          for (let k = 0; k < keepTop; k++) pushEqPair(k, 0);
+          const grp = ++ctxGroupCounter;
+          innerLeft.appendChild(makeExpanderRow(grp, midCnt, nStart + keepTop, nStart + keepTop + midCnt - 1));
+          innerRight.appendChild(makeExpanderRow(grp, midCnt, nStart + keepTop, nStart + keepTop + midCnt - 1));
+          for (let k = keepTop; k < keepTop + midCnt; k++) pushEqPair(k, grp, k - keepTop);
+          for (let k = nCnt - keepBot; k < nCnt; k++) pushEqPair(k, 0);
+        } else {
+          for (let k = 0; k < nCnt; k++) pushEqPair(k, 0);
+        }
+      } else {
+        const rowsCount = Math.max(oCnt, nCnt);
+        let firstRightRow = null;
+        for (let k = 0; k < rowsCount; k++) {
+          if (k < oCnt) {
+            innerLeft.appendChild(makePaneRow(String(oStart + k), oldHtml[oStart + k - 1], '', ' cmp-del'));
+          } else {
+            innerLeft.appendChild(makePaneRow('', ' ', '', ' cmp-empty'));
+          }
+          let rRow;
+          if (k < nCnt) {
+            rRow = makePaneRow(String(nStart + k), newHtml[nStart + k - 1], '', ' cmp-ins', 0, nStart + k);
+          } else {
+            rRow = makePaneRow('', ' ', '', ' cmp-empty', 0, nStart);
+          }
+          innerRight.appendChild(rRow);
+          if (!firstRightRow) firstRightRow = rRow;
+        }
+        if (firstRightRow) hunkRows.push(firstRightRow);
+      }
+    }
+
+    paneLeft.appendChild(innerLeft);
+    paneRight.appendChild(innerRight);
+
+    let syncingScroll = false;
+    paneLeft.addEventListener('scroll', () => {
+      if (syncingScroll) return;
+      syncingScroll = true;
+      paneRight.scrollTop = paneLeft.scrollTop;
+      paneRight.scrollLeft = paneLeft.scrollLeft;
+      syncingScroll = false;
+    });
+    paneRight.addEventListener('scroll', () => {
+      if (syncingScroll) return;
+      syncingScroll = true;
+      paneLeft.scrollTop = paneRight.scrollTop;
+      paneLeft.scrollLeft = paneRight.scrollLeft;
+      syncingScroll = false;
+    });
+
+    frag.appendChild(paneLeft);
+    frag.appendChild(paneRight);
   } else if (mode === 'side') {
     const head = document.createElement('div');
     head.className = 'cmp-head cmp-head-side';
@@ -1455,11 +1801,13 @@ function renderCompareView(scrollToFirstHunk = false) {
     head.appendChild(hR);
     frag.appendChild(head);
 
-    const makeSideEqRow = (oLn, nLn, ctxGroup = 0) => {
+    const makeSideEqRow = (oLn, nLn, ctxGroup = 0, ctxIdx = -1) => {
       const row = document.createElement('div');
       row.className = 'cmp-row cmp-row-side';
+      row.dataset.cmpLine = String(nLn);
       if (ctxGroup) {
         row.dataset.ctxGroup = String(ctxGroup);
+        row.dataset.ctxIdx = String(ctxIdx);
         if (state.compareOnlyChanges) row.classList.add('cmp-hidden');
       }
       row.appendChild(mkCell('cmp-num', String(oLn)));
@@ -1484,7 +1832,7 @@ function renderCompareView(scrollToFirstHunk = false) {
             makeExpanderRow(grp, midCnt, nStart + keepTop, nStart + keepTop + midCnt - 1)
           );
           for (let k = keepTop; k < keepTop + midCnt; k++) {
-            frag.appendChild(makeSideEqRow(oStart + k, nStart + k, grp));
+            frag.appendChild(makeSideEqRow(oStart + k, nStart + k, grp, k - keepTop));
           }
           for (let k = nCnt - keepBot; k < nCnt; k++) {
             frag.appendChild(makeSideEqRow(oStart + k, nStart + k));
@@ -1500,6 +1848,7 @@ function renderCompareView(scrollToFirstHunk = false) {
         for (let k = 0; k < rowsCount; k++) {
           const row = document.createElement('div');
           row.className = 'cmp-row cmp-row-side';
+          row.dataset.cmpLine = String(k < nCnt ? nStart + k : nStart);
           if (k < oCnt) {
             row.appendChild(mkCell('cmp-num cmp-del', String(oStart + k)));
             row.appendChild(mkCell('cmp-code cmp-del', oldHtml[oStart + k - 1], true));
@@ -1523,6 +1872,9 @@ function renderCompareView(scrollToFirstHunk = false) {
   }
 
   el.compareView.appendChild(frag);
+  for (const grpId of ctxGroups.keys()) {
+    updateExpanderContent(grpId);
+  }
   if (mode === 'orig') {
     applyOrigFolds();
   }
@@ -1545,17 +1897,40 @@ function renderCompareView(scrollToFirstHunk = false) {
     el.diffNav.classList.toggle('hidden', mode === 'orig' || hunkRows.length === 0);
   }
 
-  el.codeScroll.scrollTop = 0;
-  if (scrollToFirstHunk && mode !== 'orig' && hunkRows.length > 0) {
-    jumpDiffHunk(1);
+  // Сохраняем текущую позицию чтения (не прыгаем в начало модуля при входе или переключении режимов)
+  const scrollScope = el.compareView.querySelector('.cmp-pane-right') || el.compareView;
+  if (anchorLine > 1) {
+    const visibleNodes = scrollScope.querySelectorAll('[data-cmp-line]:not(.cmp-hidden):not(.folded-hidden)');
+    let targetNode = null;
+    for (const node of visibleNodes) {
+      targetNode = node;
+      if ((Number(node.dataset.cmpLine) || 0) >= anchorLine) break;
+    }
+    if (targetNode) {
+      targetNode.scrollIntoView({ block: 'center', behavior: 'auto' });
+    }
+    if (mode !== 'orig' && hunkRows.length > 0) {
+      let nearestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < hunkRows.length; i++) {
+        const dist = Math.abs((Number(hunkRows[i].dataset.cmpLine) || 0) - anchorLine);
+        if (dist < bestDist) {
+          bestDist = dist;
+          nearestIdx = i;
+        }
+      }
+      state.compareHunkIndex = nearestIdx - 1;
+    }
   } else {
-    const modeTitle = mode === 'side' ? 'рядом' : mode === 'orig' ? 'исходник' : 'встроенно';
-    setStatus(`Сравнение (${modeTitle}) с ${cmp.baseLabel || 'эталоном'}`);
+    el.codeScroll.scrollTop = 0;
   }
+  const modeTitle = mode === 'side' ? 'рядом' : mode === 'orig' ? 'исходник' : 'встроенно';
+  setStatus(`Сравнение (${modeTitle}) с ${cmp.baseLabel || 'эталоном'}`);
 }
 
 async function enterCompareMode(modeInput = '') {
   if (!state.file || !state.file.diff?.hasBase) return;
+  const anchorLine = getCurrentViewLine();
   const targetMode = modeInput || state.prefs.compareLayout || 'inline';
   const baseId = state.selectedBaseId || state.file.diff?.activeBaseId || '';
 
@@ -1581,17 +1956,21 @@ async function enterCompareMode(modeInput = '') {
     }
   }
 
-  const wasOff = state.compareMode === 'off';
   state.compareMode = targetMode;
-  renderCompareView(wasOff);
+  renderCompareView(anchorLine);
 }
 
-async function openDirectory(dirPath) {
+async function openDirectory(dirPath, options = {}) {
+  const { keepChatFilter = false, maxEntries = 200, query = '', skipQuick = false } = options;
+  if (!keepChatFilter) {
+    state.chatFilterActive = false;
+  }
+  state.sideServerFiltered = Boolean(query);
   setStatus(`Открытие папки ${dirPath}...`);
   try {
     const res = await app.callServerTool({
       name: 'list_directory',
-      arguments: { dirPath, bslOnly: state.prefs.bslOnly },
+      arguments: { dirPath, bslOnly: state.prefs.bslOnly, maxEntries, query, skipQuick },
     });
     if (res.isError) {
       setStatus(res.content?.[0]?.text || 'Ошибка чтения папки');
@@ -1599,16 +1978,54 @@ async function openDirectory(dirPath) {
     }
     const sc = res.structuredContent;
     state.dirListing = sc.dirListing;
-    state.quickFiles = sc.quickFiles || [];
+    recordFileStatuses(sc.dirListing?.entries);
+    if (!skipQuick && !keepChatFilter && Array.isArray(sc.quickFiles)) {
+      state.quickFiles = sc.quickFiles;
+      state.quickTotal = sc.quickTotal || sc.quickFiles.length;
+      state.quickTruncated = Boolean(sc.quickTruncated);
+      recordFileStatuses(sc.quickFiles);
+    }
     if (sc.folders) state.folders = sc.folders;
     if (sc.selectedFolder !== undefined) state.selectedFolder = sc.selectedFolder;
     renderFolderSelect();
     el.pathInput.value = state.dirListing.dirPath;
     renderSideList();
-    setStatus(`Папка: ${state.dirListing.dirPath} (${state.quickFiles.length} модулей)`);
+    setStatus(`Папка: ${state.dirListing.dirPath} (${state.quickTotal || state.quickFiles.length} модулей)`);
   } catch (err) {
     setStatus(`Ошибка: ${err.message}`);
   }
+}
+
+async function loadAllQuickFiles() {
+  const dir = (state.dirListing && state.dirListing.dirPath) || (state.file && state.file.dirPath) || '';
+  if (!dir) return;
+  const query = (el.sideFilter.value || '').trim();
+  setStatus('Загрузка всех модулей папки...');
+  try {
+    const res = await app.callServerTool({
+      name: 'find_bsl_files',
+      arguments: { dirPath: dir, query, limit: 0 },
+    });
+    if (res.isError) {
+      setStatus(res.content?.[0]?.text || 'Ошибка загрузки модулей');
+      return;
+    }
+    const sc = res.structuredContent;
+    state.quickFiles = sc.files || [];
+    state.quickTotal = sc.totalFound || state.quickFiles.length;
+    state.quickTruncated = Boolean(sc.truncated);
+    renderSideList();
+    setStatus(`Загружено модулей: ${state.quickFiles.length}`);
+  } catch (err) {
+    setStatus(`Ошибка: ${err.message}`);
+  }
+}
+
+async function loadAllDirEntries() {
+  const dir = (state.dirListing && state.dirListing.dirPath) || '';
+  if (!dir) return;
+  const query = (el.sideFilter.value || '').trim();
+  await openDirectory(dir, { keepChatFilter: state.chatFilterActive, maxEntries: 0, query, skipQuick: true });
 }
 
 async function openPathFromInput() {
@@ -1641,16 +2058,24 @@ async function applyPayload(payload) {
   if (payload.quickFiles) {
     state.quickFiles = payload.quickFiles;
   }
+  state.quickTotal = typeof payload.quickTotal === 'number' ? payload.quickTotal : state.quickFiles.length;
+  state.quickTruncated = Boolean(payload.quickTruncated);
+  state.chatFilterActive = Boolean(payload.chatFilterActive);
+  state.sideServerFiltered = false;
   state.fromChat = Boolean(payload.fromChat);
   state.batchTitle = payload.batchTitle || '';
   state.highlightedFiles = new Map();
+  state.fileStatuses = new Map();
   if (Array.isArray(payload.highlightedFiles)) {
     for (const hf of payload.highlightedFiles) {
       if (hf && hf.path) {
         state.highlightedFiles.set(hf.path.toLowerCase(), hf);
       }
     }
+    recordFileStatuses(payload.highlightedFiles);
   }
+  recordFileStatuses(payload.quickFiles);
+  recordFileStatuses(payload.dirListing?.entries);
   renderModeBadge();
   if (payload.file) {
     if (payload.deferredLoad) {
@@ -1659,12 +2084,16 @@ async function applyPayload(payload) {
       state.file = payload.file;
       state.activeLine = payload.targetLine || null;
       renderCode();
-      if (payload.targetLine) scrollToLine(payload.targetLine);
+      if (payload.targetLine) scrollToLine(payload.targetLine, { align: 'center', isTarget: true });
     }
   } else {
     renderSideList();
   }
-  setStatus(state.file ? `Открыт: ${state.file.displayTitle || state.file.fileName}` : 'Выберите файл');
+  setStatus(
+    state.file
+      ? `Открыт: ${state.file.displayTitle || state.file.fileName}${payload.targetLine ? ` (стр. ${payload.targetLine})` : ''}`
+      : 'Выберите файл'
+  );
 }
 
 // Обработчики UI
@@ -1733,7 +2162,7 @@ document.addEventListener('click', () => {
 
 el.themeSelect.addEventListener('change', () => {
   persistPrefs({ theme: el.themeSelect.value });
-  if (state.compareMode !== 'off') renderCompareView(false);
+  if (state.compareMode !== 'off') renderCompareView(getCurrentViewLine());
   else renderCode();
 });
 
@@ -1760,9 +2189,11 @@ el.chkFoldComments.addEventListener('change', () => {
 el.btnResetSettings.addEventListener('click', async () => {
   await persistPrefs({
     theme: 'configurator',
-    fontFamily: 'courier',
+    fontFamily: 'consolas',
     fontSize: 13,
     lineHeight: 1.25,
+    highlightQueries: true,
+    wordWrap: false,
     foldCommentsOnOpen: true,
     diffBaseDir: 'auto',
   });
@@ -1773,15 +2204,20 @@ el.btnResetSettings.addEventListener('click', async () => {
   }
 });
 
-el.btnQueries.addEventListener('click', () => {
-  persistPrefs({ highlightQueries: !state.prefs.highlightQueries });
-  if (state.compareMode !== 'off') renderCompareView(false);
-  else renderCode();
-});
+if (el.chkQueries) {
+  el.chkQueries.addEventListener('change', () => {
+    persistPrefs({ highlightQueries: el.chkQueries.checked });
+    if (state.compareMode !== 'off') renderCompareView(getCurrentViewLine());
+    else renderCode();
+  });
+}
 
-el.btnWrap.addEventListener('click', () => {
-  persistPrefs({ wordWrap: !state.prefs.wordWrap });
-});
+if (el.chkWrap) {
+  el.chkWrap.addEventListener('change', () => {
+    persistPrefs({ wordWrap: el.chkWrap.checked });
+    if (state.compareMode === 'side') renderCompareView(getCurrentViewLine());
+  });
+}
 
 el.btnFontMinus.addEventListener('click', () => {
   const next = Math.max(10, (state.prefs.fontSize || 13) - 1);
@@ -1858,16 +2294,59 @@ el.folderSelect.addEventListener('change', () => {
   if (el.folderSelect.value) openDirectory(el.folderSelect.value);
 });
 
+function syncClearButtons() {
+  if (el.btnSideFilterClear && el.sideFilter) {
+    el.btnSideFilterClear.classList.toggle('hidden', !el.sideFilter.value);
+  }
+  if (el.btnSearchInputClear && el.searchInput) {
+    el.btnSearchInputClear.classList.toggle('hidden', !el.searchInput.value);
+  }
+}
+
 for (const tab of el.sideTabs) {
   tab.addEventListener('click', () => {
     state.activeTab = tab.dataset.tab;
     for (const t of el.sideTabs) t.classList.toggle('active', t === tab);
     el.sideFilter.value = '';
+    syncClearButtons();
+    if (state.activeTab === 'dir' && state.dirListing?.deferred && state.dirListing.dirPath) {
+      openDirectory(state.dirListing.dirPath, { keepChatFilter: state.chatFilterActive, skipQuick: true });
+      return;
+    }
     renderSideList();
     if (state.activeTab === 'outline') {
       const act = el.sideList.querySelector('.list-item.active');
       if (act) act.scrollIntoView({ block: 'nearest', behavior: 'auto' });
     }
+  });
+}
+
+if (el.btnClearChatFilter) {
+  el.btnClearChatFilter.addEventListener('click', () => {
+    const dir = (state.dirListing && state.dirListing.dirPath) || (state.file && state.file.dirPath) || '';
+    state.chatFilterActive = false;
+    el.sideFilter.value = '';
+    syncClearButtons();
+    if (dir) openDirectory(dir);
+    else renderSideList();
+  });
+}
+
+if (el.btnSideFilterClear) {
+  el.btnSideFilterClear.addEventListener('click', () => {
+    el.sideFilter.value = '';
+    syncClearButtons();
+    el.sideFilter.dispatchEvent(new Event('input'));
+    el.sideFilter.focus();
+  });
+}
+
+if (el.btnSearchInputClear) {
+  el.btnSearchInputClear.addEventListener('click', () => {
+    el.searchInput.value = '';
+    syncClearButtons();
+    runSearch('', false);
+    el.searchInput.focus();
   });
 }
 
@@ -1921,6 +2400,31 @@ function locateOffsetInSegments(segments, flatOffset, isEnd = false) {
   const last = segments[segments.length - 1];
   return last ? { node: last.node, offset: last.end - last.start } : null;
 }
+
+// Делегированный обработчик кликов по строкам кода (один listener вместо тысяч на каждую строку)
+el.codeBody.addEventListener('click', (e) => {
+  const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+  if (!target) return;
+  const foldBtn = target.closest('.fold-btn');
+  if (foldBtn) {
+    e.stopPropagation();
+    const ln = Number(foldBtn.dataset.foldLine);
+    if (ln) toggleFold(ln);
+    return;
+  }
+  const ellipsis = target.closest('.fold-ellipsis');
+  if (ellipsis) {
+    e.stopPropagation();
+    const ln = Number(ellipsis.dataset.expandLine);
+    if (ln) expandBlock(ln);
+    return;
+  }
+  const row = target.closest('.code-row');
+  if (row) {
+    const ln = Number(row.dataset.line);
+    if (ln) setActiveLine(ln);
+  }
+});
 
 el.codeTable.addEventListener('dblclick', (e) => {
   if (e.detail !== 2) return;
@@ -1977,7 +2481,51 @@ el.codeTable.addEventListener('dblclick', (e) => {
   sel.addRange(range);
 });
 
-el.sideFilter.addEventListener('input', renderSideList);
+let sideFilterTimer = 0;
+el.sideFilter.addEventListener('input', () => {
+  syncClearButtons();
+  renderSideList();
+  const q = (el.sideFilter.value || '').trim();
+  const needServerQuick =
+    state.activeTab === 'quick' &&
+    !state.chatFilterActive &&
+    (state.quickTruncated || state.sideServerFiltered);
+  const needServerDir =
+    state.activeTab === 'dir' &&
+    state.dirListing &&
+    (state.dirListing.truncated || state.sideServerFiltered);
+  if (!needServerQuick && !needServerDir) return;
+
+  clearTimeout(sideFilterTimer);
+  sideFilterTimer = setTimeout(async () => {
+    const dir = (state.dirListing && state.dirListing.dirPath) || '';
+    if (!dir) return;
+    if (needServerQuick) {
+      state.sideServerFiltered = Boolean(q);
+      try {
+        const res = await app.callServerTool({
+          name: 'find_bsl_files',
+          arguments: { dirPath: dir, query: q, limit: 200 },
+        });
+        if (!res.isError && res.structuredContent) {
+          state.quickFiles = res.structuredContent.files || [];
+          state.quickTotal = res.structuredContent.totalFound || state.quickFiles.length;
+          state.quickTruncated = Boolean(res.structuredContent.truncated);
+          renderSideList();
+        }
+      } catch {
+        // Игнорируем ошибку серверной фильтрации
+      }
+    } else if (needServerDir) {
+      await openDirectory(dir, {
+        keepChatFilter: state.chatFilterActive,
+        maxEntries: 200,
+        query: q,
+        skipQuick: true,
+      });
+    }
+  }, 220);
+});
 
 function openGotoBar() {
   if (!state.file) return;
@@ -2000,7 +2548,7 @@ function submitGotoLine() {
   const parsed = parseInt(el.gotoInput.value, 10);
   if (Number.isNaN(parsed)) return;
   const clamped = Math.min(maxLine, Math.max(1, parsed));
-  scrollToLine(clamped, { align: 'center' });
+  scrollToLine(clamped, { align: 'center', isTarget: true });
   closeGotoBar();
 }
 
@@ -2015,9 +2563,13 @@ function openSearchBar(allowToggle = false) {
   el.searchBar.classList.remove('hidden');
   if (sel) {
     el.searchInput.value = sel.text;
+    syncClearButtons();
     runSearch(sel.text, true, sel.line);
   } else if (el.searchInput.value) {
+    syncClearButtons();
     runSearch(el.searchInput.value, false);
+  } else {
+    syncClearButtons();
   }
   el.searchInput.focus();
   el.searchInput.select();
@@ -2124,7 +2676,10 @@ el.btnSearchClose.addEventListener('click', () => {
   runSearch('', false);
 });
 
-el.searchInput.addEventListener('input', () => runSearch(el.searchInput.value, true));
+el.searchInput.addEventListener('input', () => {
+  syncClearButtons();
+  runSearch(el.searchInput.value, true);
+});
 el.searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
@@ -2225,8 +2780,11 @@ window.addEventListener('keydown', (e) => {
 
 // Регистрация обработчиков MCP Apps ДО connect()
 app.ontoolinput = ({ arguments: args }) => {
-  if (args && args.path) {
+  if (!args) return;
+  if (args.path) {
     setStatus(`Загрузка ${args.path}...`);
+  } else if (Array.isArray(args.files) && args.files.length > 0) {
+    setStatus(`Загрузка: ${args.title || `${args.files.length} модулей`}...`);
   }
 };
 

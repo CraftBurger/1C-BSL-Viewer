@@ -415,12 +415,101 @@ body.resizing {
 .side-filter input {
   width: 100%;
   height: 24px;
-  padding: 0 7px;
+  padding: 0 22px 0 7px;
   border: 1px solid var(--ui-border);
   border-radius: 4px;
   background: var(--ui-bg-2);
   color: var(--ui-text);
   font-size: 12px;
+}
+
+.input-clear-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.search-input-wrap {
+  width: 220px;
+  flex: 0 0 220px;
+}
+
+.search-input-wrap input {
+  width: 100%;
+  padding-right: 22px;
+}
+
+.input-clear-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ui-text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.input-clear-btn:hover {
+  background: var(--ui-border);
+  color: var(--ui-text);
+}
+
+.input-clear-btn.hidden {
+  display: none;
+}
+
+.chat-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--ui-accent-soft);
+  border-bottom: 1px solid var(--ui-border);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.chat-filter-bar.hidden {
+  display: none;
+}
+
+.chat-filter-text {
+  color: var(--ui-accent);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.load-more-bar {
+  margin: 6px 8px 8px;
+  padding: 6px 8px;
+  border: 1px dashed var(--ui-border);
+  border-radius: 4px;
+  background: var(--ui-bg-2);
+  color: var(--ui-text-muted);
+  font-size: 11.5px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.load-more-bar:hover {
+  border-color: var(--ui-accent);
+  color: var(--ui-accent);
+  background: var(--ui-accent-soft);
 }
 
 .side-list {
@@ -450,6 +539,11 @@ body.resizing {
   box-shadow: inset 3px 0 0 #d97706;
 }
 
+.list-item.is-new {
+  background: rgba(34, 197, 94, 0.08);
+  box-shadow: inset 3px 0 0 #16a34a;
+}
+
 .list-item.active {
   background: var(--ui-accent-soft);
   color: var(--ui-accent);
@@ -462,19 +556,32 @@ body.resizing {
   font-weight: 600;
 }
 
-.changed-badge {
+.changed-badge,
+.new-badge {
   margin-left: auto;
   font-size: 10px;
   font-weight: 700;
   padding: 1px 5px;
   border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.changed-badge {
   background: rgba(245, 158, 11, 0.22);
   color: #b45309;
-  flex-shrink: 0;
 }
 
 .theme-dark .changed-badge {
   color: #fbbf24;
+}
+
+.new-badge {
+  background: rgba(34, 197, 94, 0.2);
+  color: #15803d;
+}
+
+.theme-dark .new-badge {
+  color: #4ade80;
 }
 
 .item-icon {
@@ -538,11 +645,25 @@ body.resizing {
   align-items: center;
   height: 31px;
   flex-shrink: 0;
-  gap: 8px;
-  padding: 0 10px;
+  gap: 6px;
+  padding: 0 8px 0 6px;
   background: var(--ui-bg-2);
   border-bottom: 1px solid var(--ui-border);
   font-size: 12px;
+}
+
+.file-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.btn-icon {
+  height: 22px;
+  width: 24px;
+  padding: 0;
+  justify-content: center;
 }
 
 .file-subbar {
@@ -697,10 +818,36 @@ body.resizing {
   display: none;
 }
 
+.code-scroll.compare-split-host {
+  overflow: hidden;
+}
+
 .compare-view.compare-side,
 .code-scroll.word-wrap .compare-view {
   display: block;
   width: 100%;
+}
+
+.compare-view.compare-side-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+}
+
+.compare-view .cmp-pane {
+  height: 100%;
+  min-width: 0;
+  overflow: auto;
+}
+
+.compare-view .cmp-pane-inner {
+  display: inline-block;
+  min-width: 100%;
+}
+
+.compare-view .cmp-row-pane {
+  grid-template-columns: 44px minmax(max-content, 1fr);
 }
 
 .compare-view .cmp-head {
@@ -783,7 +930,6 @@ body.resizing {
   color: var(--ed-text);
 }
 
-.compare-view.compare-side .cmp-code,
 .code-scroll.word-wrap .compare-view .cmp-code {
   white-space: pre-wrap;
   word-break: break-word;
@@ -842,21 +988,45 @@ body.resizing {
 }
 
 .compare-view .cmp-ctx-expander {
-  padding: 2px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 22px;
+  box-sizing: border-box;
+  padding: 0 10px;
   font-family: 'Segoe UI', -apple-system, sans-serif;
   font-size: 11px;
   color: var(--ui-text-muted);
   background: var(--ui-bg-2);
   border-top: 1px dashed var(--ui-border);
   border-bottom: 1px dashed var(--ui-border);
-  cursor: pointer;
   user-select: none;
-  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
 }
 
-.compare-view .cmp-ctx-expander:hover {
+.compare-view .cmp-exp-btn {
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ui-text-muted);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.compare-view .cmp-exp-btn:hover {
+  border-color: var(--ui-accent);
   color: var(--ui-accent);
   background: var(--ui-accent-soft);
+}
+
+.compare-view .cmp-exp-method {
+  color: var(--ui-text);
+  font-weight: 500;
 }
 
 .compare-view .orig-row.active-line {
@@ -975,6 +1145,37 @@ body.resizing {
 
 .code-table:not(.diff-hidden) .code-row.active-line {
   background: var(--ed-line-active);
+}
+
+/* Явная подсветка целевой строки при переходе из чата (line) или Ctrl+G */
+@keyframes targetLineFlash {
+  0% {
+    background: rgba(213, 19, 23, 0.24);
+  }
+  55% {
+    background: rgba(245, 158, 11, 0.24);
+  }
+  100% {
+    background: rgba(245, 158, 11, 0.16);
+  }
+}
+
+.code-row.target-line,
+.code-table:not(.diff-hidden) .code-row.target-line {
+  background: rgba(245, 158, 11, 0.16);
+  animation: targetLineFlash 1.6s ease-out;
+}
+
+.theme-dark .code-row.target-line,
+.theme-dark .code-table:not(.diff-hidden) .code-row.target-line {
+  background: rgba(245, 158, 11, 0.2);
+}
+
+.code-row.target-line .line-num {
+  box-shadow: inset 4px 0 0 var(--ui-accent);
+  color: var(--ui-accent);
+  font-weight: 700;
+  background: var(--ui-accent-soft);
 }
 
 .line-num {

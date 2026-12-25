@@ -12,20 +12,10 @@
       <span class="brand">1С BSL</span>
       <span class="mode-badge" id="modeBadge" title="Режим работы просмотрщика">Панель чата</span>
       <div class="toolbar-group">
-        <button class="btn active" id="btnSidebar" title="Показать/скрыть панель файлов и структуры">Панель</button>
-        <button class="btn active" id="btnQueries" title="Подсвечивать язык запросов 1С внутри строк">Запросы</button>
-        <button class="btn" id="btnWrap" title="Перенос длинных строк">Перенос</button>
-        <button class="btn active" id="btnDiff" title="Показать/скрыть подсветку измененных строк (Git / правки в сессии)">Подсветка изменений</button>
-      </div>
-      <div class="toolbar-group">
-        <button class="btn" id="btnSearch" title="Поиск по файлу (Ctrl+F)">Поиск</button>
-        <button class="btn" id="btnFoldAll" title="Свернуть все области, методы и комментарии (Ctrl+Shift+Num-)">Свернуть все</button>
-        <button class="btn" id="btnUnfoldAll" title="Развернуть все области, методы и комментарии (Ctrl+Shift+Num+)">Развернуть все</button>
+        <button class="btn active" id="btnDiff" title="Показать/скрыть подсветку измененных строк (Git / эталон / сессия)">Подсветка изменений</button>
       </div>
       <div class="spacer"></div>
       <div class="toolbar-group settings-anchor">
-        <button class="btn" id="btnReload" title="Перечитать файл с диска">Обновить</button>
-        <button class="btn" id="btnSendCtx" title="Прикрепить текущий файл/строку к контексту чата" style="display:none">В чат</button>
         <button class="btn" id="btnSettings" title="Настройки темы, шрифта и отображения"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>Настройки</span></button>
 
         <div class="settings-popover hidden" id="settingsPopover">
@@ -40,8 +30,8 @@
           <label class="settings-row">
             <span>Шрифт кода</span>
             <select class="select-ctrl" id="fontFamilySelect">
+              <option value="consolas">Consolas (по умолчанию)</option>
               <option value="courier">Courier New (как в 1С)</option>
-              <option value="consolas">Consolas</option>
               <option value="cascadia">Cascadia Mono</option>
               <option value="jetbrains">JetBrains Mono</option>
             </select>
@@ -70,6 +60,14 @@
             </select>
           </label>
           <label class="settings-check">
+            <input type="checkbox" id="chkQueries" checked />
+            <span>Подсвечивать запросы 1С (SDBL)</span>
+          </label>
+          <label class="settings-check">
+            <input type="checkbox" id="chkWrap" />
+            <span>Перенос длинных строк</span>
+          </label>
+          <label class="settings-check">
             <input type="checkbox" id="chkFoldComments" checked />
             <span>Сворачивать комментарии при открытии</span>
           </label>
@@ -95,7 +93,14 @@
           <button class="side-tab" data-tab="dir">Папка</button>
         </div>
         <div class="side-filter">
-          <input id="sideFilter" type="text" placeholder="Фильтр..." />
+          <div class="input-clear-wrap">
+            <input id="sideFilter" type="text" placeholder="Фильтр..." />
+            <button class="input-clear-btn hidden" id="btnSideFilterClear" type="button" title="Очистить фильтр">×</button>
+          </div>
+        </div>
+        <div class="chat-filter-bar hidden" id="chatFilterBar">
+          <span class="chat-filter-text" id="chatFilterText">Отбор из чата</span>
+          <button class="btn btn-compact" id="btnClearChatFilter" type="button" title="Отключить отбор и показать все файлы папки">Показать всю папку</button>
         </div>
         <div class="side-list" id="sideList"></div>
       </aside>
@@ -103,7 +108,15 @@
 
       <main class="editor-pane">
         <div class="file-header">
+          <button class="btn btn-icon active" id="btnSidebar" type="button" title="Скрыть/показать левую панель файлов и структуры"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg></button>
           <span class="file-title" id="fileTitle">Файл не выбран</span>
+          <div class="file-actions">
+            <button class="btn btn-icon" id="btnSearch" type="button" title="Поиск по модулю (Ctrl+F)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></button>
+            <button class="btn btn-icon" id="btnFoldAll" type="button" title="Свернуть все области, методы и комментарии (Ctrl+Shift+Num-)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="8" y1="12" x2="16" y2="12"/></svg></button>
+            <button class="btn btn-icon" id="btnUnfoldAll" type="button" title="Развернуть все области, методы и комментарии (Ctrl+Shift+Num+)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg></button>
+            <button class="btn btn-icon" id="btnReload" type="button" title="Обновить файл с диска"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
+            <button class="btn btn-compact" id="btnSendCtx" type="button" title="Прикрепить текущий файл или выделенный фрагмент к контексту чата" style="display:none">В чат</button>
+          </div>
         </div>
         <div class="file-subbar">
           <select class="select-ctrl diff-base-select hidden" id="diffBaseSelect" title="Выбрать эталон из цепочки сравнения"></select>
@@ -123,7 +136,10 @@
         </div>
 
         <div class="search-bar hidden" id="searchBar">
-          <input id="searchInput" type="text" placeholder="Найти в модуле..." />
+          <div class="input-clear-wrap search-input-wrap">
+            <input id="searchInput" type="text" placeholder="Найти в модуле..." />
+            <button class="input-clear-btn hidden" id="btnSearchInputClear" type="button" title="Очистить поиск">×</button>
+          </div>
           <button class="btn" id="btnSearchPrev" title="Предыдущее совпадение (Shift+F3)">Назад</button>
           <button class="btn" id="btnSearchNext" title="Следующее совпадение (F3)">Далее</button>
           <span class="file-meta" id="searchCount"></span>

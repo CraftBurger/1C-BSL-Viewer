@@ -48,7 +48,7 @@ function loadPrefs() {
   const defaults = {
     theme: 'configurator',
     highlightQueries: true,
-    fontFamily: 'courier',
+    fontFamily: 'consolas',
     fontSize: 13,
     lineHeight: 1.25,
     foldCommentsOnOpen: true,
@@ -206,9 +206,18 @@ function appendConfigSubdirs(configItems, baseDir) {
   }
 }
 
+// Кеш иерархии папок (5 сек), чтобы не пересканировать корень рабочего пространства при каждом клике по модулю
+const folderHierarchyCache = new Map();
+const FOLDER_CACHE_TTL_MS = 5000;
+
 // Возвращает единый иерархический список папок (эпики + их подзадачи, выгрузки конфигурации 1С, остальные папки)
 function getFolderHierarchy(rootDirInput) {
   const rootDir = path.resolve(rootDirInput || resolveRootDir(loadPrefs()));
+  const cacheKey = rootDir.toLowerCase();
+  const cached = folderHierarchyCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < FOLDER_CACHE_TTL_MS) {
+    return cached.items;
+  }
   const epics = [];
   const configItems = [];
   const otherDirs = [];
@@ -271,12 +280,14 @@ function getFolderHierarchy(rootDirInput) {
 
   otherDirs.sort((a, b) => a.label.localeCompare(b.label, 'ru'));
 
-  return [
+  const items = [
     ...epics,
     ...configItems,
     ...otherDirs,
     { label: `Корень (${path.basename(rootDir) || rootDir})`, path: rootDir, group: 'root', level: 0 },
   ];
+  folderHierarchyCache.set(cacheKey, { ts: Date.now(), items });
+  return items;
 }
 
 // Возвращает список дочерних папок первого уровня для выбранного корня/эпика
@@ -594,22 +605,31 @@ function resolveBaseFile(resolvedPath, prefs) {
   }
 
   // 4. Автопоиск выгрузки конфигурации 1С (src/cf / Configuration.xml) в рабочем пространстве (в режиме auto)
+  // Если открыт файл уже внутри самой выгрузки конфигурации (и для него не задан ручной/чатовый эталон),
+  // не сравниваем его с другими случайными папками конфигурации в рабочем пространстве.
   if (prefBaseDir === 'auto' || !prefBaseDir) {
     const rootDir = resolveRootDir(prefs, resolvedPath);
     const folders = getFolderHierarchy(rootDir);
-    for (const f of folders) {
-      if (f.group === 'config' && f.level === 0) {
+    const configFolders = folders.filter((f) => f.group === 'config' && f.level === 0);
+    const isInsideAnyConfig = configFolders.some((f) => {
+      const cfgLow = path.resolve(f.path).toLowerCase();
+      return lowPath === cfgLow || lowPath.startsWith(cfgLow + path.sep);
+    });
+    if (!isInsideAnyConfig) {
+      for (const f of configFolders) {
         pushBaseDir(f.path);
       }
     }
   }
 
   const metaRel = extract1CMetaRelPath(resolvedPath);
+  let checkedExternalBaseDirs = 0;
 
   for (const cand of candidateDirs) {
-    // Не сравниваем каталог с самим собой
+    // Не сравниваем каталог с самим собой (например, файл открыт напрямую в CRMDK-git/src/cf)
     const candLow = cand.dir.toLowerCase();
     if (lowPath.startsWith(candLow + path.sep)) continue;
+    checkedExternalBaseDirs++;
 
     const relCandidates = [];
     if (metaRel) {
@@ -638,7 +658,7 @@ function resolveBaseFile(resolvedPath, prefs) {
     basePath: bases[0]?.path || '',
     baseLabel: bases[0]?.label || '',
     bases,
-    hadBaseDirs: bases.length > 0 || (candidateDirs.length > 0 && Boolean(metaRel)),
+    hadBaseDirs: bases.length > 0 || (checkedExternalBaseDirs > 0 && Boolean(metaRel)),
   };
 }
 
@@ -669,7 +689,72 @@ function parseUnifiedDiffHunks(diffText) {
   return { added, modified, deletedAfter };
 }
 
+// Кеш поиска корня Git-репозитория и результатов git diff по (mtime, size, HEAD/index)
+const gitRootCache = new Map();
+const gitDiffCache = new Map();
+
+function findGitRoot(filePath) {
+  let cur = path.dirname(path.resolve(filePath));
+  const visited = [];
+  while (true) {
+    const low = cur.toLowerCase();
+    if (gitRootCache.has(low)) {
+      const found = gitRootCache.get(low);
+      for (const v of visited) gitRootCache.set(v, found);
+      return found;
+    }
+    visited.push(low);
+    if (fs.existsSync(path.join(cur, '.git'))) {
+      for (const v of visited) gitRootCache.set(v, cur);
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      for (const v of visited) gitRootCache.set(v, '');
+      return '';
+    }
+    cur = parent;
+  }
+}
+
+function getGitRepoStamp(gitRoot) {
+  try {
+    const headStat = fs.statSync(path.join(gitRoot, '.git', 'HEAD'));
+    let idxMtime = 0;
+    try {
+      idxMtime = fs.statSync(path.join(gitRoot, '.git', 'index')).mtimeMs;
+    } catch {
+      // Игнорируем отсутствие index
+    }
+    return `${headStat.mtimeMs}:${idxMtime}`;
+  } catch {
+    return '';
+  }
+}
+
 function computeGitDiff(resolvedPath) {
+  const gitRoot = findGitRoot(resolvedPath);
+  if (!gitRoot) return null;
+
+  const key = resolvedPath.toLowerCase();
+  let fileStat;
+  try {
+    fileStat = fs.statSync(resolvedPath);
+  } catch {
+    return null;
+  }
+  const repoStamp = getGitRepoStamp(gitRoot);
+  const cached = gitDiffCache.get(key);
+  if (
+    cached &&
+    cached.mtimeMs === fileStat.mtimeMs &&
+    cached.size === fileStat.size &&
+    cached.repoStamp === repoStamp
+  ) {
+    return cached.diff;
+  }
+
+  let result = null;
   try {
     const dir = path.dirname(resolvedPath);
     const base = path.basename(resolvedPath);
@@ -678,19 +763,27 @@ function computeGitDiff(resolvedPath) {
       ['-C', dir, 'diff', '--unified=0', '--no-color', 'HEAD', '--', base],
       { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }
     );
-    if (!out || !out.trim()) return null;
-    const parsed = parseUnifiedDiffHunks(out);
-    if (
-      parsed.added.length === 0 &&
-      parsed.modified.length === 0 &&
-      parsed.deletedAfter.length === 0
-    ) {
-      return null;
+    if (out && out.trim()) {
+      const parsed = parseUnifiedDiffHunks(out);
+      if (
+        parsed.added.length > 0 ||
+        parsed.modified.length > 0 ||
+        parsed.deletedAfter.length > 0
+      ) {
+        result = { source: 'git', ...parsed };
+      }
     }
-    return { source: 'git', ...parsed };
   } catch {
-    return null;
+    result = null;
   }
+
+  gitDiffCache.set(key, {
+    mtimeMs: fileStat.mtimeMs,
+    size: fileStat.size,
+    repoStamp,
+    diff: result,
+  });
+  return result;
 }
 
 // Читает версию файла из Git HEAD (для режима сравнения Было/Стало в Git-репозиториях)
@@ -715,6 +808,79 @@ function readGitHeadContent(resolvedPath) {
   } catch {
     return null;
   }
+}
+
+// Алгоритм Myers O((N+M)*D) для точного построчного diff на файлах любого размера
+// без квадратичного лимита N*M (откат к блочному сравнению только при D > 2500 измененных строк)
+function computeMyersOps(aMid, bMid, prefix) {
+  const n = aMid.length;
+  const m = bMid.length;
+  const maxD = Math.min(n + m, 2500);
+  const offset = maxD;
+  const v = new Int32Array(2 * maxD + 1);
+  const trace = [];
+
+  let foundD = -1;
+  for (let d = 0; d <= maxD; d++) {
+    const snap = new Int32Array(2 * d + 1);
+    for (let k = -d; k <= d; k += 2) {
+      let x;
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1];
+      } else {
+        x = v[offset + k - 1] + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && aMid[x] === bMid[y]) {
+        x++;
+        y++;
+      }
+      v[offset + k] = x;
+      snap[k + d] = x;
+      if (x >= n && y >= m) {
+        foundD = d;
+        break;
+      }
+    }
+    trace.push(snap);
+    if (foundD >= 0) break;
+  }
+
+  if (foundD < 0) return null;
+
+  const revOps = [];
+  let x = n;
+  let y = m;
+  for (let d = foundD; d > 0; d--) {
+    const prev = trace[d - 1];
+    const k = x - y;
+    const prevK =
+      k === -d || (k !== d && prev[k - 1 + (d - 1)] < prev[k + 1 + (d - 1)])
+        ? k + 1
+        : k - 1;
+    const prevX = prev[prevK + (d - 1)];
+    const prevY = prevX - prevK;
+
+    while (x > prevX && y > prevY) {
+      x--;
+      y--;
+      revOps.push({ type: 'eq', o: prefix + x + 1, n: prefix + y + 1 });
+    }
+    if (x === prevX) {
+      y--;
+      revOps.push({ type: 'ins', o: prefix + x + 1, n: prefix + y + 1 });
+    } else {
+      x--;
+      revOps.push({ type: 'del', o: prefix + x + 1, n: prefix + y + 1 });
+    }
+  }
+  while (x > 0 && y > 0) {
+    x--;
+    y--;
+    revOps.push({ type: 'eq', o: prefix + x + 1, n: prefix + y + 1 });
+  }
+  revOps.reverse();
+  return revOps;
 }
 
 // Строит компактный список выровненных блоков [type, oldStart, oldCount, newStart, newCount] (1-based)
@@ -752,81 +918,46 @@ function computeAlignedHunks(oldText, newText) {
     hunks.push(['ins', prefix + 1, 0, prefix + 1, bMid.length]);
   } else if (bMid.length === 0 && aMid.length > 0) {
     hunks.push(['del', prefix + 1, aMid.length, prefix + 1, 0]);
-  } else if (aMid.length * bMid.length > 1200000) {
-    hunks.push(['mod', prefix + 1, aMid.length, prefix + 1, bMid.length]);
   } else if (aMid.length > 0 && bMid.length > 0) {
-    const m = aMid.length;
-    const n = bMid.length;
-    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
-    for (let i = m - 1; i >= 0; i--) {
-      for (let j = n - 1; j >= 0; j--) {
-        if (aMid[i] === bMid[j]) {
-          dp[i][j] = dp[i + 1][j + 1] + 1;
-        } else {
-          dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
-        }
-      }
-    }
-
-    const ops = [];
-    let i = 0;
-    let j = 0;
-    while (i < m && j < n) {
-      if (aMid[i] === bMid[j]) {
-        ops.push({ type: 'eq', o: prefix + i + 1, n: prefix + j + 1 });
-        i++;
-        j++;
-      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-        ops.push({ type: 'del', o: prefix + i + 1, n: prefix + j + 1 });
-        i++;
-      } else {
-        ops.push({ type: 'ins', o: prefix + i + 1, n: prefix + j + 1 });
-        j++;
-      }
-    }
-    while (i < m) {
-      ops.push({ type: 'del', o: prefix + i + 1, n: prefix + j + 1 });
-      i++;
-    }
-    while (j < n) {
-      ops.push({ type: 'ins', o: prefix + i + 1, n: prefix + j + 1 });
-      j++;
-    }
-
-    let k = 0;
-    while (k < ops.length) {
-      if (ops[k].type === 'eq') {
-        const oStart = ops[k].o;
-        const nStart = ops[k].n;
-        let cnt = 0;
-        while (k < ops.length && ops[k].type === 'eq') {
-          cnt++;
-          k++;
-        }
-        hunks.push(['eq', oStart, cnt, nStart, cnt]);
-      } else {
-        let oStart = null;
-        let nStart = null;
-        let delCnt = 0;
-        let insCnt = 0;
-        const fallbackO = ops[k].o;
-        const fallbackN = ops[k].n;
-        while (k < ops.length && ops[k].type !== 'eq') {
-          if (ops[k].type === 'del') {
-            if (oStart === null) oStart = ops[k].o;
-            delCnt++;
-          } else {
-            if (nStart === null) nStart = ops[k].n;
-            insCnt++;
+    const ops = computeMyersOps(aMid, bMid, prefix);
+    if (!ops) {
+      hunks.push(['mod', prefix + 1, aMid.length, prefix + 1, bMid.length]);
+    } else {
+      let k = 0;
+      while (k < ops.length) {
+        if (ops[k].type === 'eq') {
+          const oStart = ops[k].o;
+          const nStart = ops[k].n;
+          let cnt = 0;
+          while (k < ops.length && ops[k].type === 'eq') {
+            cnt++;
+            k++;
           }
-          k++;
-        }
-        if (delCnt > 0 && insCnt > 0) {
-          hunks.push(['mod', oStart, delCnt, nStart, insCnt]);
-        } else if (delCnt > 0) {
-          hunks.push(['del', oStart, delCnt, fallbackN, 0]);
-        } else if (insCnt > 0) {
-          hunks.push(['ins', fallbackO, 0, nStart, insCnt]);
+          hunks.push(['eq', oStart, cnt, nStart, cnt]);
+        } else {
+          let oStart = null;
+          let nStart = null;
+          let delCnt = 0;
+          let insCnt = 0;
+          const fallbackO = ops[k].o;
+          const fallbackN = ops[k].n;
+          while (k < ops.length && ops[k].type !== 'eq') {
+            if (ops[k].type === 'del') {
+              if (oStart === null) oStart = ops[k].o;
+              delCnt++;
+            } else {
+              if (nStart === null) nStart = ops[k].n;
+              insCnt++;
+            }
+            k++;
+          }
+          if (delCnt > 0 && insCnt > 0) {
+            hunks.push(['mod', oStart, delCnt, nStart, insCnt]);
+          } else if (delCnt > 0) {
+            hunks.push(['del', oStart, delCnt, fallbackN, 0]);
+          } else if (insCnt > 0) {
+            hunks.push(['ins', fallbackO, 0, nStart, insCnt]);
+          }
         }
       }
     }
@@ -838,109 +969,24 @@ function computeAlignedHunks(oldText, newText) {
   return hunks;
 }
 
-// Вычисляет построчный diff между базовым снимком сессии и текущим содержимым (для файлов вне Git)
+// Вычисляет построчный diff на базе общего движка Myers (для файлов вне Git и эталонов)
 function computeSessionDiff(oldText, newText) {
   if (oldText === newText) return null;
-  const a = oldText.replace(/\r\n/g, '\n').split('\n');
-  const b = newText.replace(/\r\n/g, '\n').split('\n');
-
-  // Срезаем совпадающие начало и конец, чтобы ускорить LCS
-  let prefix = 0;
-  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
-    prefix++;
-  }
-  let suffix = 0;
-  while (
-    suffix < a.length - prefix &&
-    suffix < b.length - prefix &&
-    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-  ) {
-    suffix++;
-  }
-
-  const aMid = a.slice(prefix, a.length - suffix);
-  const bMid = b.slice(prefix, b.length - suffix);
+  const hunks = computeAlignedHunks(oldText, newText);
   const added = [];
   const modified = [];
   const deletedAfter = [];
 
-  if (aMid.length === 0 && bMid.length > 0) {
-    for (let i = 0; i < bMid.length; i++) added.push(prefix + i + 1);
-    return { source: 'session', added, modified, deletedAfter };
-  }
-  if (bMid.length === 0 && aMid.length > 0) {
-    deletedAfter.push(Math.max(1, prefix));
-    return { source: 'session', added, modified, deletedAfter };
-  }
-
-  // Защита от квадратичной сложности на очень больших измененных блоках
-  if (aMid.length * bMid.length > 1200000) {
-    const common = Math.min(aMid.length, bMid.length);
-    for (let i = 0; i < common; i++) modified.push(prefix + i + 1);
-    for (let i = common; i < bMid.length; i++) added.push(prefix + i + 1);
-    return { source: 'session', added, modified, deletedAfter };
-  }
-
-  const m = aMid.length;
-  const n = bMid.length;
-  const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      if (aMid[i] === bMid[j]) {
-        dp[i][j] = dp[i + 1][j + 1] + 1;
-      } else {
-        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
-      }
-    }
-  }
-
-  const ops = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (aMid[i] === bMid[j]) {
-      ops.push({ type: 'eq', line: prefix + j + 1 });
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      ops.push({ type: 'del', line: prefix + j });
-      i++;
-    } else {
-      ops.push({ type: 'ins', line: prefix + j + 1 });
-      j++;
-    }
-  }
-  while (i < m) {
-    ops.push({ type: 'del', line: prefix + j });
-    i++;
-  }
-  while (j < n) {
-    ops.push({ type: 'ins', line: prefix + j + 1 });
-    j++;
-  }
-
-  // Группируем соседние del + ins в modified, чистые ins в added, чистые del в deletedAfter
-  let k = 0;
-  while (k < ops.length) {
-    if (ops[k].type === 'eq') {
-      k++;
-      continue;
-    }
-    const dels = [];
-    const ins = [];
-    while (k < ops.length && ops[k].type !== 'eq') {
-      if (ops[k].type === 'del') dels.push(ops[k].line);
-      else ins.push(ops[k].line);
-      k++;
-    }
-    if (dels.length > 0 && ins.length > 0) {
-      const common = Math.min(dels.length, ins.length);
-      for (let x = 0; x < common; x++) modified.push(ins[x]);
-      for (let x = common; x < ins.length; x++) added.push(ins[x]);
-    } else if (ins.length > 0) {
-      for (const ln of ins) added.push(ln);
-    } else if (dels.length > 0) {
-      deletedAfter.push(Math.max(1, dels[0]));
+  for (const [type, _oStart, oCnt, nStart, nCnt] of hunks) {
+    if (type === 'eq') continue;
+    if (type === 'mod') {
+      const common = Math.min(oCnt, nCnt);
+      for (let i = 0; i < common; i++) modified.push(nStart + i);
+      for (let i = common; i < nCnt; i++) added.push(nStart + i);
+    } else if (type === 'ins') {
+      for (let i = 0; i < nCnt; i++) added.push(nStart + i);
+    } else if (type === 'del') {
+      deletedAfter.push(Math.max(1, nStart - 1));
     }
   }
 
@@ -1183,6 +1229,83 @@ function getFileCompare(filePath, baseId = '', prefsInput = null) {
   };
 }
 
+// Быстро определяет реальный статус файла для бейджа в списке модулей ('changed' | 'new' | 'new_session' | 'none')
+function getFileChangeStatus(resolvedPath, prefs, gitDirtyRelSet = null, gitRootForBatch = '') {
+  try {
+    const stat = fs.statSync(resolvedPath);
+    if (!stat.isFile() || stat.size > 400 * 1024) return 'none';
+    if (gitDirtyRelSet && gitRootForBatch) {
+      const rel = path.relative(gitRootForBatch, resolvedPath).replace(/\\/g, '/').toLowerCase();
+      if (gitDirtyRelSet.has(rel)) return 'changed';
+    } else if (computeGitDiff(resolvedPath)) {
+      return 'changed';
+    }
+
+    const baseInfo = resolveBaseFile(resolvedPath, prefs);
+    const content = readTextWithoutBom(resolvedPath);
+    const key = resolvedPath.toLowerCase();
+
+    if (baseInfo.bases.length > 0) {
+      const firstBase = baseInfo.bases[0];
+      const baseStat = fs.statSync(firstBase.path);
+      if (baseStat.size <= 400 * 1024) {
+        const baseContent = readTextWithoutBom(firstBase.path);
+        return baseContent !== content ? 'changed' : 'none';
+      }
+    }
+
+    if (sessionSnapshots.has(key) && sessionSnapshots.get(key) !== content) {
+      return baseInfo.hadBaseDirs ? 'new_session' : 'changed';
+    }
+    if (baseInfo.hadBaseDirs) return 'new';
+    return 'none';
+  } catch {
+    return 'none';
+  }
+}
+
+function attachChangeStatuses(fileList, prefs, maxCount = 40) {
+  if (!Array.isArray(fileList) || fileList.length === 0 || fileList.length > maxCount) return;
+
+  // Группируем файлы по Git-репозиториям, чтобы выполнить 1 пакетный git diff --name-only вместо N запусков
+  const byGitRoot = new Map();
+  for (const item of fileList) {
+    if (!item || !item.path || (item.type && item.type !== 'file')) continue;
+    const gr = findGitRoot(item.path);
+    if (gr) {
+      const key = gr.toLowerCase();
+      if (!byGitRoot.has(key)) byGitRoot.set(key, { root: gr, rels: [] });
+      byGitRoot.get(key).rels.push(path.relative(gr, path.resolve(item.path)).replace(/\\/g, '/'));
+    }
+  }
+  const dirtyByRoot = new Map();
+  for (const [key, info] of byGitRoot.entries()) {
+    const dirtySet = new Set();
+    try {
+      const out = execFileSync(
+        'git',
+        ['-C', info.root, 'diff', '--name-only', 'HEAD', '--', ...info.rels],
+        { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      for (const ln of String(out || '').split(/\r?\n/)) {
+        const clean = ln.trim().replace(/^"|"$/g, '').replace(/\\/g, '/').toLowerCase();
+        if (clean) dirtySet.add(clean);
+      }
+    } catch {
+      // Игнорируем ошибку пакетного git diff
+    }
+    dirtyByRoot.set(key, dirtySet);
+  }
+
+  for (const item of fileList) {
+    if (item && item.path && (!item.type || item.type === 'file')) {
+      const gr = findGitRoot(item.path);
+      const dirtySet = gr ? dirtyByRoot.get(gr.toLowerCase()) || null : null;
+      item.changeStatus = getFileChangeStatus(item.path, prefs, dirtySet, gr);
+    }
+  }
+}
+
 function readBslFile(filePath, prefsInput = null, preferredBaseId = '') {
   const prefs = prefsInput || loadPrefs();
   const resolved = path.resolve(filePath);
@@ -1215,15 +1338,17 @@ function readBslFile(filePath, prefsInput = null, preferredBaseId = '') {
   };
 }
 
-function listDirectory(dirPath, bslOnly = true) {
+function listDirectory(dirPath, bslOnly = true, maxEntries = 200, query = '') {
   const resolved = path.resolve(dirPath || resolveRootDir(loadPrefs()));
   const entries = fs.readdirSync(resolved, { withFileTypes: true });
+  const q = (query || '').trim().toLowerCase();
   const dirs = [];
   const files = [];
   const allowedExts = new Set(['.bsl', '.os', '.xml', '.md', '.txt']);
 
   for (const ent of entries) {
     if (ent.name.startsWith('.') && ent.name !== '.claude') continue;
+    if (q && !ent.name.toLowerCase().includes(q)) continue;
     if (ent.isDirectory()) {
       if (SKIP_DIRS.has(ent.name)) continue;
       dirs.push({
@@ -1254,23 +1379,33 @@ function listDirectory(dirPath, bslOnly = true) {
   dirs.sort((a, b) => a.name.localeCompare(b.name, 'ru'));
   files.sort((a, b) => a.name.localeCompare(b.name, 'ru'));
 
+  const allEntries = [...dirs, ...files];
+  const unlimited = maxEntries === 0;
+  const limit = unlimited ? allEntries.length : Math.max(50, Number(maxEntries) || 200);
+  const truncated = !unlimited && allEntries.length > limit;
   const parent = path.dirname(resolved);
   return {
     dirPath: resolved,
     parentPath: parent !== resolved ? parent : '',
-    entries: [...dirs, ...files],
+    entries: truncated ? allEntries.slice(0, limit) : allEntries,
+    totalEntries: allEntries.length,
+    truncated,
+    query: q,
   };
 }
 
-function findBslFiles(startDir, query = '', limit = 150) {
+function findBslFiles(startDir, query = '', limit = 200) {
   const resolved = path.resolve(startDir || resolveRootDir(loadPrefs()));
   const q = (query || '').trim().toLowerCase();
+  const unlimited = limit === 0;
+  const effectiveLimit = unlimited ? 15000 : Math.max(20, Number(limit) || 200);
+  const maxNodes = unlimited || q ? 25000 : 12000;
   const results = [];
-  const maxNodes = 4000;
   let visited = 0;
+  let totalFound = 0;
 
   function walk(dir, depth) {
-    if (results.length >= limit || visited >= maxNodes || depth > 8) return;
+    if (visited >= maxNodes || depth > 8) return;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -1278,7 +1413,7 @@ function findBslFiles(startDir, query = '', limit = 150) {
       return;
     }
     for (const ent of entries) {
-      if (results.length >= limit || visited >= maxNodes) break;
+      if (visited >= maxNodes) break;
       visited++;
       if (ent.isDirectory()) {
         if (SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) continue;
@@ -1294,15 +1429,18 @@ function findBslFiles(startDir, query = '', limit = 150) {
           rel.toLowerCase().includes(q) ||
           desc.displayTitle.toLowerCase().includes(q)
         ) {
-          results.push({
-            name: ent.name,
-            relPath: rel,
-            path: full,
-            ext,
-            objectTitle: desc.objectTitle,
-            moduleTitle: desc.moduleTitle,
-            displayTitle: desc.displayTitle,
-          });
+          totalFound++;
+          if (results.length < effectiveLimit) {
+            results.push({
+              name: ent.name,
+              relPath: rel,
+              path: full,
+              ext,
+              objectTitle: desc.objectTitle,
+              moduleTitle: desc.moduleTitle,
+              displayTitle: desc.displayTitle,
+            });
+          }
         }
       }
     }
@@ -1312,8 +1450,9 @@ function findBslFiles(startDir, query = '', limit = 150) {
   results.sort((a, b) => a.relPath.localeCompare(b.relPath, 'ru'));
   return {
     rootPath: resolved,
-    query,
-    truncated: results.length >= limit || visited >= maxNodes,
+    query: q,
+    totalFound,
+    truncated: totalFound > results.length || visited >= maxNodes,
     files: results,
   };
 }
@@ -1409,7 +1548,7 @@ function resolveInitialTarget(inputPath, prefs, rootDir) {
 }
 
 const server = new Server(
-  { name: 'bsl-viewer', version: '1.2.0' },
+  { name: 'bsl-viewer', version: '1.2.1' },
   { capabilities: { tools: {}, resources: {} } }
 );
 
@@ -1558,6 +1697,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           dirPath: { type: 'string' },
           bslOnly: { type: 'boolean' },
+          maxEntries: { type: 'number' },
+          query: { type: 'string' },
+          quickLimit: { type: 'number' },
+          skipQuick: { type: 'boolean' },
         },
       },
       _meta: {
@@ -1700,24 +1843,53 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         saveDiffBasesToDisk();
       }
 
-      const dirListing = listDirectory(effectiveDir, prefs.bslOnly);
-      const quickFiles = findBslFiles(effectiveDir, '', 120).files;
+      // При передаче конкретных файлов из чата включаем отбор по переданным модулям (не сканируем огромную папку заранее)
+      const chatFilterActive = highlightedFiles.length > 0;
+      let dirListing;
+      let quickFiles;
+      let quickTotal = 0;
+      let quickTruncated = false;
 
-      // Гарантируем, что все переданные из чата модули есть в списке quickFiles
-      const existingSet = new Set(quickFiles.map((q) => q.path.toLowerCase()));
-      for (const hf of highlightedFiles) {
-        if (!existingSet.has(hf.path.toLowerCase())) {
-          quickFiles.unshift({
-            name: hf.name,
-            relPath: path.relative(effectiveDir, hf.path) || hf.name,
-            path: hf.path,
-            ext: path.extname(hf.path).toLowerCase(),
-            objectTitle: hf.objectTitle,
-            moduleTitle: hf.moduleTitle,
-            displayTitle: hf.label || hf.displayTitle,
-          });
-          existingSet.add(hf.path.toLowerCase());
+      if (chatFilterActive) {
+        const resolvedDir = path.resolve(effectiveDir);
+        const parentDir = path.dirname(resolvedDir);
+        dirListing = {
+          dirPath: resolvedDir,
+          parentPath: parentDir !== resolvedDir ? parentDir : '',
+          entries: [],
+          totalEntries: 0,
+          truncated: false,
+          deferred: true,
+        };
+        quickFiles = highlightedFiles.map((hf) => ({
+          name: hf.name,
+          relPath: path.relative(resolvedDir, hf.path) || hf.name,
+          path: hf.path,
+          ext: path.extname(hf.path).toLowerCase(),
+          objectTitle: hf.objectTitle,
+          moduleTitle: hf.moduleTitle,
+          displayTitle: hf.label || hf.displayTitle,
+        }));
+        quickTotal = quickFiles.length;
+        quickTruncated = false;
+      } else {
+        dirListing = listDirectory(effectiveDir, prefs.bslOnly, 200);
+        const quickFound = findBslFiles(effectiveDir, '', 200);
+        quickFiles = quickFound.files;
+        quickTotal = quickFound.totalFound;
+        quickTruncated = quickFound.truncated;
+      }
+
+      // Вычисляем реальный статус изменений для файлов из чата и небольших папок задач (<= 40 файлов)
+      attachChangeStatuses(highlightedFiles, prefs, 40);
+      if (chatFilterActive) {
+        const stMap = new Map(highlightedFiles.map((h) => [h.path.toLowerCase(), h.changeStatus || 'none']));
+        for (const q of quickFiles) {
+          q.changeStatus = stMap.get(q.path.toLowerCase()) || 'none';
         }
+      } else {
+        attachChangeStatuses(quickFiles, prefs, 40);
+        attachChangeStatuses(dirListing.entries, prefs, 40);
       }
 
       let fileData = null;
@@ -1725,7 +1897,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       if (target.filePath) {
         const stat = fs.statSync(target.filePath);
-        if (stat.size <= 350 * 1024) {
+        if (stat.size <= 150 * 1024) {
           fileData = readBslFile(target.filePath, prefs);
         } else {
           deferredLoad = true;
@@ -1756,6 +1928,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         selectedFolder,
         dirListing,
         quickFiles,
+        quickTotal,
+        quickTruncated,
+        chatFilterActive,
         fromChat,
         highlightedFiles,
         batchTitle: typeof args.title === 'string' ? args.title : '',
@@ -1763,6 +1938,30 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         deferredLoad,
         targetLine: firstLine,
       };
+
+      // Гарантируем, что CallToolResult не превысит лимит Antigravity (1 MiB)
+      const MAX_TOOL_PAYLOAD_BYTES = 450 * 1024;
+      if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_TOOL_PAYLOAD_BYTES) {
+        if (payload.file && payload.file.content) {
+          payload.deferredLoad = true;
+          payload.file = {
+            filePath: payload.file.filePath,
+            fileName: payload.file.fileName,
+            dirPath: payload.file.dirPath,
+            sizeBytes: payload.file.sizeBytes,
+            content: '',
+          };
+        }
+        if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_TOOL_PAYLOAD_BYTES) {
+          if (payload.dirListing && Array.isArray(payload.dirListing.entries)) {
+            payload.dirListing.entries = payload.dirListing.entries.slice(0, 80);
+            payload.dirListing.truncated = true;
+          }
+          if (Array.isArray(payload.quickFiles) && payload.quickFiles.length > 60) {
+            payload.quickFiles = payload.quickFiles.slice(0, 60);
+          }
+        }
+      }
 
       const summary =
         highlightedFiles.length > 0
@@ -1798,22 +1997,45 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (name === 'list_directory') {
       const prefs = loadPrefs();
       const bslOnly = args.bslOnly !== undefined ? Boolean(args.bslOnly) : true;
-      const listing = listDirectory(args.dirPath, bslOnly);
-      const quickFiles = findBslFiles(listing.dirPath, '', 80).files;
+      const maxEntries = args.maxEntries !== undefined ? Number(args.maxEntries) : 200;
+      const query = typeof args.query === 'string' ? args.query : '';
+      const listing = listDirectory(args.dirPath, bslOnly, maxEntries, query);
+      let quickFiles = null;
+      let quickTotal = 0;
+      let quickTruncated = false;
+      if (!args.skipQuick) {
+        const qLimit = args.quickLimit !== undefined ? Number(args.quickLimit) : 200;
+        const quickFound = findBslFiles(listing.dirPath, '', qLimit);
+        quickFiles = quickFound.files;
+        quickTotal = quickFound.totalFound;
+        quickTruncated = quickFound.truncated;
+        attachChangeStatuses(quickFiles, prefs, 40);
+      }
+      attachChangeStatuses(listing.entries, prefs, 40);
       const rootDir = resolveRootDir(prefs, listing.dirPath);
       const folders = getFolderHierarchy(rootDir);
       const selectedFolder = matchSelectedFolder(listing.dirPath, folders);
-      savePrefs({ lastDir: listing.dirPath, bslOnly });
+      if (!query) {
+        savePrefs({ lastDir: listing.dirPath, bslOnly });
+      }
       return {
-        content: [{ type: 'text', text: `Каталог ${listing.dirPath}: ${listing.entries.length} элементов` }],
-        structuredContent: { dirListing: listing, quickFiles, folders, selectedFolder },
+        content: [{ type: 'text', text: `Каталог ${listing.dirPath}: ${listing.entries.length} из ${listing.totalEntries}` }],
+        structuredContent: {
+          dirListing: listing,
+          quickFiles,
+          quickTotal,
+          quickTruncated,
+          folders,
+          selectedFolder,
+        },
       };
     }
 
     if (name === 'find_bsl_files') {
-      const found = findBslFiles(args.dirPath, args.query || '', args.limit || 150);
+      const lim = args.limit !== undefined ? Number(args.limit) : 200;
+      const found = findBslFiles(args.dirPath, args.query || '', lim);
       return {
-        content: [{ type: 'text', text: `Найдено файлов: ${found.files.length}` }],
+        content: [{ type: 'text', text: `Найдено файлов: ${found.files.length} из ${found.totalFound}` }],
         structuredContent: found,
       };
     }
