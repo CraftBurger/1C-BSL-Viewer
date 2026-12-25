@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
-    "@modelcontextprotocol/ext-apps": "latest"
+    "@modelcontextprotocol/ext-apps": "^2.2.0"
   },
   "devDependencies": {
     "esbuild": "^0.25.0"

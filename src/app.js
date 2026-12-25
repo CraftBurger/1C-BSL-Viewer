@@ -60,11 +60,22 @@ const state = {
   compareHunkRows: [],
   compareHunkIndex: -1,
   compareOnlyChanges: true,
+  compareExpandGroupFn: null,
+  origOutline: [],
   origFoldMap: new Map(),
   origFoldedLines: new Set(),
   origActiveLine: null,
   selectedBaseId: '',
   canUpdateContext: false,
+  hostTheme: 'light',
+  prefsSyncedFromServer: false,
+  reqSeq: {
+    openFile: 0,
+    compare: 0,
+    openDir: 0,
+    loadAllQuick: 0,
+    sideFilter: 0,
+  },
 };
 
 const el = {
@@ -88,6 +99,8 @@ const el = {
   lineHeightSelect: document.getElementById('lineHeightSelect'),
   diffBaseDirSelect: document.getElementById('diffBaseDirSelect'),
   chkFoldComments: document.getElementById('chkFoldComments'),
+  chkBslOnly: document.getElementById('chkBslOnly'),
+  btnClearDiffBases: document.getElementById('btnClearDiffBases'),
   btnResetSettings: document.getElementById('btnResetSettings'),
   btnUpDir: document.getElementById('btnUpDir'),
   pathInput: document.getElementById('pathInput'),
@@ -140,12 +153,26 @@ function setStatus(msg) {
   el.statusLeft.textContent = msg;
 }
 
+function resolveEffectiveTheme() {
+  if (state.prefs.theme === 'auto') {
+    return state.hostTheme === 'dark' ? 'dark' : 'configurator';
+  }
+  return state.prefs.theme === 'dark' ? 'dark' : 'configurator';
+}
+
 function applyPrefsToDom() {
+  const effectiveTheme = resolveEffectiveTheme();
   document.body.classList.remove('theme-configurator', 'theme-dark');
-  document.body.classList.add(state.prefs.theme === 'dark' ? 'theme-dark' : 'theme-configurator');
-  el.themeSelect.value = state.prefs.theme === 'dark' ? 'dark' : 'configurator';
+  document.body.classList.add(effectiveTheme === 'dark' ? 'theme-dark' : 'theme-configurator');
+  if (el.themeSelect) {
+    el.themeSelect.value =
+      state.prefs.theme === 'auto' || state.prefs.theme === 'dark' || state.prefs.theme === 'configurator'
+        ? state.prefs.theme
+        : 'configurator';
+  }
   if (el.chkQueries) el.chkQueries.checked = Boolean(state.prefs.highlightQueries);
   if (el.chkWrap) el.chkWrap.checked = Boolean(state.prefs.wordWrap);
+  if (el.chkBslOnly) el.chkBslOnly.checked = state.prefs.bslOnly !== false;
   el.codeScroll.classList.toggle('word-wrap', Boolean(state.prefs.wordWrap));
   const showDiff = state.prefs.showDiff !== false;
   if (el.btnDiff) el.btnDiff.classList.toggle('active', showDiff);
@@ -170,6 +197,21 @@ function applyPrefsToDom() {
   if (typeof state.prefs.sidebarWidth === 'number' && state.prefs.sidebarWidth >= 160) {
     el.sidebar.style.width = `${state.prefs.sidebarWidth}px`;
   }
+  updateStatusRight();
+}
+
+function updateStatusRight() {
+  if (!el.statusRight) return;
+  const themeLbl = resolveEffectiveTheme() === 'dark' ? 'Темная 1С' : 'Конфигуратор 1С';
+  const is1C = !state.file || isFile1CCode(state.file);
+  const modeLbl = !is1C ? 'Текст' : state.prefs.highlightQueries ? 'BSL + Запросы' : 'Только BSL';
+  el.statusRight.textContent = `${themeLbl} | ${modeLbl}`;
+}
+
+function isFile1CCode(fileObj) {
+  if (!fileObj) return true;
+  if (typeof fileObj.is1CCode === 'boolean') return fileObj.is1CCode;
+  return /\.(bsl|os)$/i.test(fileObj.fileName || fileObj.filePath || '');
 }
 
 async function persistPrefs(patch) {
@@ -297,7 +339,7 @@ function recordFileStatuses(list) {
 
 // Асинхронно подтягивает актуальные статусы файлов с сервера (убирает устаревшие бейджи при открытии старых карточек из чата)
 async function refreshFileStatuses(paths) {
-  if (!Array.isArray(paths) || paths.length === 0 || paths.length > 40) return;
+  if (!Array.isArray(paths) || paths.length === 0 || paths.length > 200) return;
   const unique = Array.from(new Set(paths.filter((p) => typeof p === 'string' && p.trim())));
   if (unique.length === 0) return;
   try {
@@ -320,6 +362,20 @@ async function refreshFileStatuses(paths) {
   } catch {
     // Фоновое обновление статусов не должно мешать основному просмотру
   }
+}
+
+// Стабильная сортировка списка Модули: вызывается только при загрузке папки, смене фильтра или ручном обновлении,
+// чтобы кликнутый файл не прыгал под курсором при уточнении его статуса.
+function sortQuickFiles() {
+  if (!Array.isArray(state.quickFiles) || state.quickFiles.length <= 1) return;
+  state.quickFiles.sort((a, b) => {
+    const la = a.path.toLowerCase();
+    const lb = b.path.toLowerCase();
+    const sa = state.highlightedFiles.has(la) ? 0 : (state.fileStatuses.get(la) && state.fileStatuses.get(la) !== 'none' ? 1 : 2);
+    const sb = state.highlightedFiles.has(lb) ? 0 : (state.fileStatuses.get(lb) && state.fileStatuses.get(lb) !== 'none' ? 1 : 2);
+    if (sa !== sb) return sa - sb;
+    return (a.relPath || a.name || '').localeCompare(b.relPath || b.name || '', 'ru');
+  });
 }
 
 function renderStatusBadgeHtml(filePath) {
@@ -353,15 +409,8 @@ function renderSideList() {
       el.sideList.innerHTML = '<div class="empty-state">Нет .bsl файлов в текущей папке</div>';
       return;
     }
-    // Файлы из чата и измененные/новые модули поднимаем в начало списка
-    const sorted = [...items].sort((a, b) => {
-      const la = a.path.toLowerCase();
-      const lb = b.path.toLowerCase();
-      const sa = state.highlightedFiles.has(la) ? 0 : (state.fileStatuses.get(la) && state.fileStatuses.get(la) !== 'none' ? 1 : 2);
-      const sb = state.highlightedFiles.has(lb) ? 0 : (state.fileStatuses.get(lb) && state.fileStatuses.get(lb) !== 'none' ? 1 : 2);
-      return sa - sb;
-    });
-    for (const f of sorted) {
+    // Сохраняем стабильный порядок списка (пересортировка выполняется только в sortQuickFiles)
+    for (const f of items) {
       const hl = state.highlightedFiles.get(f.path.toLowerCase()) || null;
       const badge = renderStatusBadgeHtml(f.path);
       const isActive = Boolean(state.file && state.file.filePath.toLowerCase() === f.path.toLowerCase());
@@ -389,7 +438,8 @@ function renderSideList() {
   }
 
   if (state.activeTab === 'outline') {
-    const items = (state.outline || []).filter(
+    const activeOutline = state.compareMode === 'orig' ? state.origOutline : state.outline;
+    const items = (activeOutline || []).filter(
       (it) => !filter || it.name.toLowerCase().includes(filter)
     );
     if (items.length === 0) {
@@ -418,7 +468,7 @@ function renderSideList() {
       const badges = [];
       if (it.isExport) badges.push('Экспорт');
       if (it.directive) badges.push(it.directive);
-      const diffStat = state.outlineDiffStats.get(it.line) || null;
+      const diffStat = state.compareMode === 'orig' ? null : (state.outlineDiffStats.get(it.line) || null);
       let diffBadgeHtml = '';
       if (diffStat) {
         const diffTxt = formatRangeDiffText(diffStat);
@@ -502,11 +552,24 @@ function renderCode() {
   el.fileMeta.textContent = `${f.lineCount} стр. | ${(f.sizeBytes / 1024).toFixed(1)} КБ`;
   el.pathInput.value = (state.dirListing && state.dirListing.dirPath) || f.dirPath || '';
 
-  const { htmlLines } = highlightBslLines(f.content, {
-    highlightQueries: state.prefs.highlightQueries,
-  });
-  state.outline = extractOutline(f.content);
-  const commentFolds = extractCommentFolds(f.content);
+  const is1CCode = isFile1CCode(f);
+  let htmlLines;
+  let commentFolds = [];
+  if (is1CCode) {
+    htmlLines = highlightBslLines(f.content, {
+      highlightQueries: state.prefs.highlightQueries,
+    }).htmlLines;
+    state.outline = extractOutline(f.content);
+    commentFolds = extractCommentFolds(f.content);
+  } else {
+    htmlLines = f.content
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .split('\n')
+      .map((ln) => escapeText(ln));
+    state.outline = [];
+  }
+  state.origOutline = [];
   state.foldedLines = new Set();
   state.foldMap = new Map();
   for (const it of state.outline) {
@@ -528,6 +591,7 @@ function renderCode() {
   state.compareData = null;
   state.compareHunkRows = [];
   state.compareHunkIndex = -1;
+  state.compareExpandGroupFn = null;
   state.origFoldMap = new Map();
   state.origFoldedLines = new Set();
   state.origActiveLine = null;
@@ -580,8 +644,10 @@ function renderCode() {
     else if (diffTotal > 0) liveStatus = 'changed';
     state.fileStatuses.set(f.filePath.toLowerCase(), liveStatus);
   }
-  // Собираем начала блоков изменений для быстрого перехода кнопками вверх/вниз
-  const changedLines = Array.from(new Set([...diffAddSet, ...diffModSet, ...diffDelSet])).sort((a, b) => a - b);
+  // Собираем начала блоков изменений для быстрого перехода кнопками вверх/вниз (0 -> строка 1)
+  const changedLines = Array.from(
+    new Set([...diffAddSet, ...diffModSet, ...Array.from(diffDelSet, (ln) => Math.max(1, ln))])
+  ).sort((a, b) => a - b);
   state.diffHunks = [];
   for (let i = 0; i < changedLines.length; i++) {
     if (i === 0 || changedLines[i] > changedLines[i - 1] + 1) {
@@ -666,7 +732,10 @@ function renderCode() {
   const delPrefix = new Int32Array(totalLines + 1);
   for (const ln of diffAddSet) if (ln >= 1 && ln <= totalLines) addPrefix[ln] = 1;
   for (const ln of diffModSet) if (ln >= 1 && ln <= totalLines) modPrefix[ln] = 1;
-  for (const ln of diffDelSet) if (ln >= 1 && ln <= totalLines) delPrefix[ln] = 1;
+  for (const ln of diffDelSet) {
+    const mapped = Math.max(1, ln);
+    if (mapped <= totalLines) delPrefix[mapped] += 1;
+  }
   for (let i = 1; i <= totalLines; i++) {
     addPrefix[i] += addPrefix[i - 1];
     modPrefix[i] += modPrefix[i - 1];
@@ -697,7 +766,8 @@ function renderCode() {
     const isFolded = foldItem ? state.foldedLines.has(lineNum) : false;
     const diffCls =
       (diffAddSet.has(lineNum) ? ' diff-add' : diffModSet.has(lineNum) ? ' diff-mod' : '') +
-      (diffDelSet.has(lineNum) ? ' diff-del' : '');
+      (diffDelSet.has(lineNum) ? ' diff-del' : '') +
+      (lineNum === 1 && diffDelSet.has(0) ? ' diff-del-top' : '');
 
     let foldCell = '';
     let ellipsisHtml = '';
@@ -751,10 +821,7 @@ function renderCode() {
 
   updateActiveOutlineForLine(state.activeLine || 1, false);
   updateFoldButtonsTitle();
-
-  el.statusRight.textContent = `${state.prefs.theme === 'dark' ? 'Темная 1С' : 'Конфигуратор 1С'} | ${
-    state.prefs.highlightQueries ? 'BSL + Запросы' : 'Только BSL'
-  }`;
+  updateStatusRight();
 
   if (state.activeTab === 'outline' || state.activeTab === 'quick' || state.activeTab === 'dir') {
     renderSideList();
@@ -775,9 +842,10 @@ function formatRangeDiffText(stat) {
 }
 
 function findOutlineAtLine(lineNum) {
+  const list = state.compareMode === 'orig' ? state.origOutline : state.outline;
   let method = null;
   let region = null;
-  for (const it of state.outline || []) {
+  for (const it of list || []) {
     if (it.kind === 'region') {
       if (it.line <= lineNum && lineNum <= (it.endLine || Infinity)) {
         region = it;
@@ -1184,7 +1252,61 @@ function setActiveLine(lineNum, scrollOutlineIntoView = true, isTarget = false) 
   updateActiveOutlineForLine(lineNum, scrollOutlineIntoView);
 }
 
+function scrollCompareToLine(lineNum, options = {}) {
+  const { align = 'center', fromOutline = false } = options;
+  if (!el.compareView || state.compareMode === 'off') return;
+
+  if (state.compareMode === 'orig') {
+    let changed = false;
+    for (const it of state.origFoldMap.values()) {
+      if (it.line < lineNum && lineNum <= it.endLine && state.origFoldedLines.has(it.line)) {
+        state.origFoldedLines.delete(it.line);
+        changed = true;
+      }
+    }
+    if (changed) applyOrigFolds();
+    setOrigActiveLine(lineNum);
+    updateActiveOutlineForLine(lineNum, !fromOutline);
+    const row = el.compareView.querySelector(`.orig-row[data-orig-line="${lineNum}"]`);
+    if (row) {
+      row.scrollIntoView({ block: align === 'top' ? 'start' : 'center', behavior: 'smooth' });
+    }
+    return;
+  }
+
+  const scrollScope = el.compareView.querySelector('.cmp-pane-right') || el.compareView;
+  let targetNode = scrollScope.querySelector(`[data-cmp-line="${lineNum}"]:not(.cmp-ctx-expander)`);
+  if (!targetNode) {
+    const allNodes = scrollScope.querySelectorAll('[data-cmp-line]:not(.cmp-ctx-expander)');
+    for (const node of allNodes) {
+      targetNode = node;
+      if ((Number(node.dataset.cmpLine) || 0) >= lineNum) break;
+    }
+  }
+  if (!targetNode) return;
+
+  // Если целевая строка скрыта внутри свернутого неизмененного блока - раскрываем этот блок
+  if (targetNode.classList.contains('cmp-hidden') && targetNode.dataset.ctxGroup && state.compareExpandGroupFn) {
+    state.compareExpandGroupFn(Number(targetNode.dataset.ctxGroup));
+  }
+
+  targetNode.scrollIntoView({ block: align === 'top' ? 'start' : 'center', behavior: 'smooth' });
+  const paneLeft = el.compareView.querySelector('.cmp-pane-left');
+  const paneRight = el.compareView.querySelector('.cmp-pane-right');
+  if (paneLeft && paneRight) {
+    requestAnimationFrame(() => {
+      paneLeft.scrollTop = paneRight.scrollTop;
+    });
+  }
+  outlineLockedByClick = true;
+  updateActiveOutlineForLine(lineNum, !fromOutline);
+}
+
 function scrollToLine(lineNum, options = {}) {
+  if (state.compareMode !== 'off') {
+    scrollCompareToLine(lineNum, options);
+    return;
+  }
   const { align = 'center', fromOutline = false, isTarget = false } = options;
   unfoldAncestorsOfLine(lineNum);
   setActiveLine(lineNum, !fromOutline, isTarget);
@@ -1242,7 +1364,7 @@ function collectCodeTextNodes(tdCode) {
     acceptNode(node) {
       if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
       const parentEl = node.parentElement;
-      if (parentEl && parentEl.closest('.fold-ellipsis')) {
+      if (parentEl && (parentEl.closest('.fold-ellipsis') || parentEl.closest('.fold-diff-badge'))) {
         return NodeFilter.FILTER_REJECT;
       }
       return NodeFilter.FILTER_ACCEPT;
@@ -1399,6 +1521,9 @@ function jumpSearch(delta) {
 }
 
 async function openFile(filePath, targetLine = null, baseId = '', restoreCompareMode = 'off') {
+  const seq = ++state.reqSeq.openFile;
+  // Сбрасываем возможный in-flight запрос сравнения от предыдущего файла
+  state.reqSeq.compare++;
   setStatus(`Чтение ${filePath}...`);
   try {
     const args = { filePath };
@@ -1407,6 +1532,7 @@ async function openFile(filePath, targetLine = null, baseId = '', restoreCompare
       name: 'read_bsl_file',
       arguments: args,
     });
+    if (seq !== state.reqSeq.openFile) return;
     if (res.isError) {
       setStatus(res.content?.[0]?.text || 'Ошибка чтения файла');
       return;
@@ -1421,6 +1547,7 @@ async function openFile(filePath, targetLine = null, baseId = '', restoreCompare
       setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}${targetLine ? ` (стр. ${targetLine})` : ''}`);
     }
   } catch (err) {
+    if (seq !== state.reqSeq.openFile) return;
     setStatus(`Ошибка: ${err.message}`);
   }
 }
@@ -1457,16 +1584,21 @@ function getCurrentViewLine() {
 }
 
 function exitCompareMode() {
-  const anchorLine = getCurrentViewLine();
+  const prevMode = state.compareMode;
+  const rawAnchor = getCurrentViewLine();
+  state.reqSeq.compare++;
   state.compareMode = 'off';
   state.compareHunkRows = [];
   state.compareHunkIndex = -1;
+  state.compareExpandGroupFn = null;
+  state.origOutline = [];
   state.origFoldMap = new Map();
   state.origFoldedLines = new Set();
   state.origActiveLine = null;
   if (el.compareView) {
     el.compareView.classList.add('hidden');
     el.compareView.classList.remove('compare-side', 'compare-side-split');
+    el.compareView.innerHTML = '';
   }
   if (el.codeScroll) el.codeScroll.classList.remove('compare-split-host');
   if (el.compareSeg) el.compareSeg.classList.add('hidden');
@@ -1475,6 +1607,8 @@ function exitCompareMode() {
   if (el.codeTable && state.file) el.codeTable.style.display = 'table';
   if (el.diffNav) el.diffNav.classList.toggle('hidden', state.diffHunks.length === 0);
   if (state.file) {
+    const maxLine = Math.max(1, state.file.lineCount || 1);
+    const anchorLine = Math.max(1, Math.min(rawAnchor, maxLine));
     if (anchorLine > 1) {
       const row = el.codeBody.querySelector(`.code-row[data-line="${anchorLine}"]`);
       if (row) {
@@ -1482,6 +1616,10 @@ function exitCompareMode() {
         row.scrollIntoView({ block: 'center', behavior: 'auto' });
       }
     }
+    if (prevMode === 'orig' && state.activeTab === 'outline') {
+      renderSideList();
+    }
+    updateActiveOutlineForLine(anchorLine, false);
     setStatus(`Открыт: ${state.file.displayTitle || state.file.fileName}`);
   }
   updateFoldButtonsTitle();
@@ -1612,10 +1750,16 @@ function renderCompareView(anchorLineInput = 0) {
   const anchorLine = Number(anchorLineInput) || 0;
   const mode = state.compareMode;
   const cmp = state.compareData;
+  const is1CCode = isFile1CCode(state.file);
   const hlOpts = { highlightQueries: state.prefs.highlightQueries };
   const oldText = cmp.baseContent || '';
-  const oldHtml = highlightBslLines(oldText, hlOpts).htmlLines;
-  const newHtml = highlightBslLines(state.file.content || '', hlOpts).htmlLines;
+  const newText = state.file.content || '';
+  const oldHtml = is1CCode
+    ? highlightBslLines(oldText, hlOpts).htmlLines
+    : oldText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').map((ln) => escapeText(ln));
+  const newHtml = is1CCode
+    ? highlightBslLines(newText, hlOpts).htmlLines
+    : newText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').map((ln) => escapeText(ln));
 
   const isSideUnwrapped = mode === 'side' && !state.prefs.wordWrap;
   el.compareView.classList.toggle('compare-side', mode === 'side' && !isSideUnwrapped);
@@ -1782,8 +1926,9 @@ function renderCompareView(anchorLineInput = 0) {
   const MIN_COLLAPSE = 6;
 
   if (mode === 'orig') {
-    const origOutline = extractOutline(oldText);
-    const origComments = extractCommentFolds(oldText);
+    const origOutline = is1CCode ? extractOutline(oldText) : [];
+    const origComments = is1CCode ? extractCommentFolds(oldText) : [];
+    state.origOutline = origOutline;
     state.origFoldMap = new Map();
     state.origFoldedLines = new Set();
     state.origActiveLine = null;
@@ -1922,7 +2067,7 @@ function renderCompareView(anchorLineInput = 0) {
           if (!firstRow) firstRow = row;
           frag.appendChild(row);
         }
-        if (firstRow) hunkRows.push(firstRow);
+        if (firstRow) hunkRows.push({ row: firstRow, pairRow: null, line: nStart });
       }
     }
   } else if (mode === 'side' && isSideUnwrapped) {
@@ -1981,13 +2126,18 @@ function renderCompareView(anchorLineInput = 0) {
         }
       } else {
         const rowsCount = Math.max(oCnt, nCnt);
+        let firstLeftRow = null;
         let firstRightRow = null;
         for (let k = 0; k < rowsCount; k++) {
+          let lRow;
           if (k < oCnt) {
-            innerLeft.appendChild(makePaneRow(String(oStart + k), oldHtml[oStart + k - 1], '', ' cmp-del'));
+            lRow = makePaneRow(String(oStart + k), oldHtml[oStart + k - 1], '', ' cmp-del');
           } else {
-            innerLeft.appendChild(makePaneRow('', ' ', '', ' cmp-empty'));
+            lRow = makePaneRow('', ' ', '', ' cmp-empty');
           }
+          innerLeft.appendChild(lRow);
+          if (!firstLeftRow) firstLeftRow = lRow;
+
           let rRow;
           if (k < nCnt) {
             rRow = makePaneRow(String(nStart + k), newHtml[nStart + k - 1], '', ' cmp-ins', 0, nStart + k);
@@ -1997,7 +2147,9 @@ function renderCompareView(anchorLineInput = 0) {
           innerRight.appendChild(rRow);
           if (!firstRightRow) firstRightRow = rRow;
         }
-        if (firstRightRow) hunkRows.push(firstRightRow);
+        if (firstRightRow) {
+          hunkRows.push({ row: firstRightRow, pairRow: firstLeftRow, line: nStart });
+        }
       }
     }
 
@@ -2005,12 +2157,27 @@ function renderCompareView(anchorLineInput = 0) {
     paneRight.appendChild(innerRight);
 
     let syncingScroll = false;
+    let splitScrollRaf = 0;
+    const scheduleSplitOutlineSync = () => {
+      if (outlineLockedByClick || splitScrollRaf) return;
+      splitScrollRaf = requestAnimationFrame(() => {
+        splitScrollRaf = 0;
+        if (outlineLockedByClick || state.compareMode !== 'side') return;
+        const topLine = getCurrentViewLine();
+        updateActiveOutlineForLine(topLine, true);
+      });
+    };
+    paneLeft.addEventListener('wheel', releaseOutlineLock, { passive: true });
+    paneRight.addEventListener('wheel', releaseOutlineLock, { passive: true });
+    paneLeft.addEventListener('mousedown', releaseOutlineLock);
+    paneRight.addEventListener('mousedown', releaseOutlineLock);
     paneLeft.addEventListener('scroll', () => {
       if (syncingScroll) return;
       syncingScroll = true;
       paneRight.scrollTop = paneLeft.scrollTop;
       paneRight.scrollLeft = paneLeft.scrollLeft;
       syncingScroll = false;
+      scheduleSplitOutlineSync();
     });
     paneRight.addEventListener('scroll', () => {
       if (syncingScroll) return;
@@ -2018,6 +2185,7 @@ function renderCompareView(anchorLineInput = 0) {
       paneLeft.scrollTop = paneRight.scrollTop;
       paneLeft.scrollLeft = paneRight.scrollLeft;
       syncingScroll = false;
+      scheduleSplitOutlineSync();
     });
 
     frag.appendChild(paneLeft);
@@ -2099,7 +2267,7 @@ function renderCompareView(anchorLineInput = 0) {
           if (!firstRow) firstRow = row;
           frag.appendChild(row);
         }
-        if (firstRow) hunkRows.push(firstRow);
+        if (firstRow) hunkRows.push({ row: firstRow, pairRow: null, line: nStart });
       }
     }
   }
@@ -2108,6 +2276,14 @@ function renderCompareView(anchorLineInput = 0) {
   for (const grpId of ctxGroups.keys()) {
     updateExpanderContent(grpId);
   }
+  state.compareExpandGroupFn = (groupId) => {
+    const g = ctxGroups.get(groupId);
+    if (!g) return;
+    const rows = el.compareView.querySelectorAll(`[data-ctx-group="${groupId}"]`);
+    for (const r of rows) r.classList.remove('cmp-hidden');
+    g.curStartIdx = g.curEndIdx + 1;
+    updateExpanderContent(groupId);
+  };
   if (mode === 'orig') {
     applyOrigFolds();
   }
@@ -2129,6 +2305,9 @@ function renderCompareView(anchorLineInput = 0) {
   if (el.diffNav) {
     el.diffNav.classList.toggle('hidden', mode === 'orig' || hunkRows.length === 0);
   }
+  if (state.activeTab === 'outline') {
+    renderSideList();
+  }
 
   // Сохраняем текущую позицию чтения (не прыгаем в начало модуля при входе или переключении режимов)
   const scrollScope = el.compareView.querySelector('.cmp-pane-right') || el.compareView;
@@ -2142,18 +2321,6 @@ function renderCompareView(anchorLineInput = 0) {
     if (targetNode) {
       targetNode.scrollIntoView({ block: 'center', behavior: 'auto' });
     }
-    if (mode !== 'orig' && hunkRows.length > 0) {
-      let nearestIdx = 0;
-      let bestDist = Infinity;
-      for (let i = 0; i < hunkRows.length; i++) {
-        const dist = Math.abs((Number(hunkRows[i].dataset.cmpLine) || 0) - anchorLine);
-        if (dist < bestDist) {
-          bestDist = dist;
-          nearestIdx = i;
-        }
-      }
-      state.compareHunkIndex = nearestIdx - 1;
-    }
   } else {
     el.codeScroll.scrollTop = 0;
   }
@@ -2164,38 +2331,46 @@ function renderCompareView(anchorLineInput = 0) {
 
 async function enterCompareMode(modeInput = '') {
   if (!state.file || !state.file.diff?.hasBase) return;
+  const seq = ++state.reqSeq.compare;
+  const targetFilePath = state.file.filePath;
   const anchorLine = getCurrentViewLine();
   const targetMode = modeInput || state.prefs.compareLayout || 'inline';
   const baseId = state.selectedBaseId || state.file.diff?.activeBaseId || '';
 
   if (
     !state.compareData ||
-    state.compareData.filePath !== state.file.filePath ||
+    state.compareData.filePath !== targetFilePath ||
     state.compareData.baseId !== baseId
   ) {
     setStatus('Загрузка исходной версии для сравнения...');
     try {
       const res = await app.callServerTool({
         name: 'get_file_compare',
-        arguments: { filePath: state.file.filePath, baseId },
+        arguments: { filePath: targetFilePath, baseId },
       });
+      if (seq !== state.reqSeq.compare || !state.file || state.file.filePath !== targetFilePath) {
+        return;
+      }
       if (res.isError) {
         setStatus(res.content?.[0]?.text || 'Не удалось загрузить исходник');
         return;
       }
       state.compareData = res.structuredContent;
     } catch (err) {
+      if (seq !== state.reqSeq.compare) return;
       setStatus(`Ошибка сравнения: ${err.message}`);
       return;
     }
   }
 
+  if (seq !== state.reqSeq.compare || !state.file || state.file.filePath !== targetFilePath) return;
   state.compareMode = targetMode;
   renderCompareView(anchorLine);
 }
 
 async function openDirectory(dirPath, options = {}) {
   const { keepChatFilter = false, maxEntries = 200, query = '', skipQuick = false } = options;
+  const seq = ++state.reqSeq.openDir;
   if (!keepChatFilter) {
     state.chatFilterActive = false;
   }
@@ -2206,6 +2381,7 @@ async function openDirectory(dirPath, options = {}) {
       name: 'list_directory',
       arguments: { dirPath, bslOnly: state.prefs.bslOnly, maxEntries, query, skipQuick },
     });
+    if (seq !== state.reqSeq.openDir) return;
     if (res.isError) {
       setStatus(res.content?.[0]?.text || 'Ошибка чтения папки');
       return;
@@ -2218,6 +2394,7 @@ async function openDirectory(dirPath, options = {}) {
       state.quickTotal = sc.quickTotal || sc.quickFiles.length;
       state.quickTruncated = Boolean(sc.quickTruncated);
       recordFileStatuses(sc.quickFiles);
+      sortQuickFiles();
     }
     if (sc.folders) state.folders = sc.folders;
     if (sc.selectedFolder !== undefined) state.selectedFolder = sc.selectedFolder;
@@ -2226,6 +2403,7 @@ async function openDirectory(dirPath, options = {}) {
     renderSideList();
     setStatus(`Папка: ${state.dirListing.dirPath} (${state.quickTotal || state.quickFiles.length} модулей)`);
   } catch (err) {
+    if (seq !== state.reqSeq.openDir) return;
     setStatus(`Ошибка: ${err.message}`);
   }
 }
@@ -2233,6 +2411,7 @@ async function openDirectory(dirPath, options = {}) {
 async function loadAllQuickFiles() {
   const dir = (state.dirListing && state.dirListing.dirPath) || (state.file && state.file.dirPath) || '';
   if (!dir) return;
+  const seq = ++state.reqSeq.loadAllQuick;
   const query = (el.sideFilter.value || '').trim();
   setStatus('Загрузка всех модулей папки...');
   try {
@@ -2240,17 +2419,20 @@ async function loadAllQuickFiles() {
       name: 'find_bsl_files',
       arguments: { dirPath: dir, query, limit: 0 },
     });
+    if (seq !== state.reqSeq.loadAllQuick) return;
     if (res.isError) {
       setStatus(res.content?.[0]?.text || 'Ошибка загрузки модулей');
       return;
     }
     const sc = res.structuredContent;
     state.quickFiles = sc.files || [];
-    state.quickTotal = sc.totalFound || state.quickFiles.length;
+    state.quickTotal = sc.totalFound || sc.quickFiles.length;
     state.quickTruncated = Boolean(sc.truncated);
+    sortQuickFiles();
     renderSideList();
     setStatus(`Загружено модулей: ${state.quickFiles.length}`);
   } catch (err) {
+    if (seq !== state.reqSeq.loadAllQuick) return;
     setStatus(`Ошибка: ${err.message}`);
   }
 }
@@ -2265,19 +2447,69 @@ async function loadAllDirEntries() {
 async function openPathFromInput() {
   const val = (el.pathInput.value || '').trim();
   if (!val) return;
-  if (/\.(bsl|os|xml|md|txt)$/i.test(val)) {
-    await openFile(val);
-  } else {
-    await openDirectory(val);
+  try {
+    const res = await app.callServerTool({
+      name: 'stat_path',
+      arguments: { targetPath: val },
+    });
+    const st = res?.structuredContent;
+    if (res?.isError || !st || !st.exists) {
+      setStatus(`Путь не найден: ${val}`);
+      return;
+    }
+    if (st.type === 'dir') {
+      await openDirectory(st.path);
+    } else if (st.type === 'file') {
+      await openFile(st.path);
+    } else {
+      setStatus(`Неподдерживаемый тип пути: ${val}`);
+    }
+  } catch (err) {
+    setStatus(`Ошибка проверки пути: ${err.message}`);
+  }
+}
+
+async function syncLivePrefsFromServer() {
+  try {
+    const res = await app.callServerTool({ name: 'get_preferences', arguments: {} });
+    if (!res.isError && res.structuredContent?.prefs) {
+      state.prefs = { ...state.prefs, ...res.structuredContent.prefs };
+      state.prefsSyncedFromServer = true;
+      applyPrefsToDom();
+    }
+  } catch {
+    // Игнорируем ошибку фоновой синхронизации настроек
+  }
+}
+
+async function verifyInlineFileFreshness(fileObj, targetLine) {
+  if (!fileObj || !fileObj.filePath) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'stat_path',
+      arguments: { targetPath: fileObj.filePath },
+    });
+    const st = res?.structuredContent;
+    if (!st || !st.exists || st.type !== 'file') return;
+    if (
+      state.file &&
+      state.file.filePath.toLowerCase() === fileObj.filePath.toLowerCase() &&
+      (st.mtime !== fileObj.mtime || st.sizeBytes !== fileObj.sizeBytes)
+    ) {
+      await openFile(fileObj.filePath, targetLine, state.selectedBaseId, state.compareMode);
+    }
+  } catch {
+    // Игнорируем ошибку фоновой проверки актуальности
   }
 }
 
 async function applyPayload(payload) {
   if (!payload) return;
-  if (payload.prefs) {
+  if (payload.prefs && !state.prefsSyncedFromServer) {
     state.prefs = { ...state.prefs, ...payload.prefs };
     applyPrefsToDom();
   }
+  syncLivePrefsFromServer();
   if (payload.folders) {
     state.folders = payload.folders;
   }
@@ -2310,9 +2542,10 @@ async function applyPayload(payload) {
   }
   recordFileStatuses(payload.quickFiles);
   recordFileStatuses(payload.dirListing?.entries);
+  sortQuickFiles();
   renderModeBadge();
   // Фоново актуализируем статусы (важно при повторном открытии ранее сохраненной карточки из чата)
-  if (state.quickFiles.length > 0 && state.quickFiles.length <= 40) {
+  if (state.quickFiles.length > 0 && state.quickFiles.length <= 200) {
     refreshFileStatuses(state.quickFiles.map((f) => f.path));
   }
   if (payload.file) {
@@ -2323,6 +2556,7 @@ async function applyPayload(payload) {
       state.activeLine = payload.targetLine || null;
       renderCode();
       if (payload.targetLine) scrollToLine(payload.targetLine, { align: 'center', isTarget: true });
+      verifyInlineFileFreshness(payload.file, payload.targetLine);
     }
   } else {
     renderSideList();
@@ -2413,18 +2647,50 @@ el.lineHeightSelect.addEventListener('change', () => {
 });
 
 el.diffBaseDirSelect.addEventListener('change', async () => {
+  const prevMode = state.compareMode;
+  const anchorLine = getCurrentViewLine();
   await persistPrefs({ diffBaseDir: el.diffBaseDirSelect.value });
   if (state.file) {
-    await openFile(state.file.filePath, state.activeLine);
+    await openFile(state.file.filePath, anchorLine, '', prevMode);
   }
 });
 
 el.chkFoldComments.addEventListener('change', () => {
+  // Только сохраняем настройку без перерисовки текущего модуля, чтобы не сбрасывать ручное сворачивание и прокрутку
   persistPrefs({ foldCommentsOnOpen: el.chkFoldComments.checked });
-  renderCode();
 });
 
+if (el.chkBslOnly) {
+  el.chkBslOnly.addEventListener('change', async () => {
+    await persistPrefs({ bslOnly: el.chkBslOnly.checked });
+    if (state.dirListing && state.dirListing.dirPath) {
+      await openDirectory(state.dirListing.dirPath, {
+        keepChatFilter: state.chatFilterActive,
+        skipQuick: true,
+      });
+    }
+  });
+}
+
+if (el.btnClearDiffBases) {
+  el.btnClearDiffBases.addEventListener('click', async () => {
+    const prevMode = state.compareMode;
+    const anchorLine = getCurrentViewLine();
+    try {
+      await app.callServerTool({ name: 'clear_diff_bases', arguments: {} });
+      setStatus('Сохраненные привязки эталонов очищены');
+      if (state.file) {
+        await openFile(state.file.filePath, anchorLine, '', prevMode);
+      }
+    } catch (err) {
+      setStatus(`Ошибка сброса эталонов: ${err.message}`);
+    }
+  });
+}
+
 el.btnResetSettings.addEventListener('click', async () => {
+  const prevMode = state.compareMode;
+  const anchorLine = getCurrentViewLine();
   await persistPrefs({
     theme: 'configurator',
     fontFamily: 'consolas',
@@ -2433,10 +2699,11 @@ el.btnResetSettings.addEventListener('click', async () => {
     highlightQueries: true,
     wordWrap: false,
     foldCommentsOnOpen: true,
+    bslOnly: true,
     diffBaseDir: 'auto',
   });
   if (state.file) {
-    await openFile(state.file.filePath, state.activeLine);
+    await openFile(state.file.filePath, anchorLine, '', prevMode);
   } else {
     renderCode();
   }
@@ -2469,38 +2736,111 @@ el.btnFontPlus.addEventListener('click', () => {
 
 el.btnReload.addEventListener('click', () => {
   if (state.file) {
-    openFile(state.file.filePath, state.activeLine, state.selectedBaseId, state.compareMode);
+    openFile(state.file.filePath, getCurrentViewLine(), state.selectedBaseId, state.compareMode);
+    if (state.quickFiles.length > 0 && state.quickFiles.length <= 200) {
+      refreshFileStatuses(state.quickFiles.map((f) => f.path)).then(() => {
+        sortQuickFiles();
+        if (state.activeTab === 'quick') renderSideList();
+      });
+    }
   }
 });
 
-let allCodeSelected = false;
+let allCodeSelectedMode = '';
 let ignoreNextSelectionChange = false;
 document.addEventListener('selectionchange', () => {
   if (ignoreNextSelectionChange) {
     ignoreNextSelectionChange = false;
     return;
   }
-  allCodeSelected = false;
+  allCodeSelectedMode = '';
 });
 
 document.addEventListener('copy', (e) => {
-  if (!allCodeSelected || !state.file || typeof state.file.content !== 'string') return;
-  if (e.clipboardData) {
+  if (!allCodeSelectedMode || !e.clipboardData) return;
+  if (allCodeSelectedMode === 'orig' && state.compareData && typeof state.compareData.baseContent === 'string') {
+    e.preventDefault();
+    e.clipboardData.setData('text/plain', state.compareData.baseContent);
+    const cnt = state.compareData.baseContent.replace(/\r\n/g, '\n').split('\n').length;
+    setStatus(`Скопирована исходная версия модуля (${cnt} стр.)`);
+    return;
+  }
+  if (allCodeSelectedMode === 'current' && state.file && typeof state.file.content === 'string') {
     e.preventDefault();
     e.clipboardData.setData('text/plain', state.file.content);
     setStatus(`Скопирован весь модуль (${state.file.lineCount} стр.)`);
   }
 });
 
+// Извлекает чистый выделенный текст кода (без номеров строк, знаков diff и бейджей сворачивания)
+// и реальный диапазон строк выделения внутри #codeTable или #compareView
+function extractCleanCodeSelection() {
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  const inTable = el.codeTable && el.codeTable.contains(range.commonAncestorContainer);
+  const inCompare = el.compareView && el.compareView.contains(range.commonAncestorContainer);
+  if (!inTable && !inCompare) return null;
+
+  const container = inCompare ? el.compareView : el.codeTable;
+  const rowSelector = inCompare ? '.cmp-row' : '.code-row';
+  const rows = container.querySelectorAll(rowSelector);
+  const lineNums = [];
+  for (const row of rows) {
+    if (typeof sel.containsNode === 'function' && sel.containsNode(row, true)) {
+      const ln = inCompare
+        ? Number(row.dataset.origLine || row.dataset.cmpLine || 0)
+        : Number(row.dataset.line || 0);
+      if (ln > 0) lineNums.push(ln);
+    }
+  }
+
+  const fragment = range.cloneContents();
+  const wrapper = document.createElement('div');
+  wrapper.appendChild(fragment);
+  for (const junk of wrapper.querySelectorAll(
+    '.fold-ellipsis, .fold-diff-badge, .fold-btn, .line-num, .line-fold, .cmp-num, .cmp-sign, .cmp-head, .cmp-ctx-expander'
+  )) {
+    junk.remove();
+  }
+
+  // Если в выделении несколько строк таблицы/grid, собираем их построчно с \n
+  const clonedRows = wrapper.querySelectorAll('tr, .cmp-row');
+  let cleanText = '';
+  if (clonedRows.length > 0) {
+    const outLines = [];
+    for (const cr of clonedRows) {
+      outLines.push((cr.textContent || '').replace(/\r\n/g, '\n'));
+    }
+    cleanText = outLines.join('\n').trim();
+  } else {
+    cleanText = (wrapper.textContent || '').trim();
+  }
+
+  if (!cleanText) return null;
+  const startLine = lineNums.length > 0 ? Math.min(...lineNums) : null;
+  const endLine = lineNums.length > 0 ? Math.max(...lineNums) : null;
+  return { text: cleanText, startLine, endLine };
+}
+
 el.btnSendCtx.addEventListener('click', async () => {
   if (!state.canUpdateContext || !state.file) return;
-  const sel = window.getSelection()?.toString()?.trim();
-  const label = state.activeLine
-    ? `${state.file.fileName}:${state.activeLine}`
-    : state.file.fileName;
-  const text = sel
-    ? `Файл ${state.file.filePath} (выделенный фрагмент):\n\`\`\`bsl\n${sel}\n\`\`\``
-    : `Файл ${state.file.filePath}${state.activeLine ? `, строка ${state.activeLine}` : ''}`;
+  const selInfo = extractCleanCodeSelection();
+  const fallbackLine = state.compareMode !== 'off' ? getCurrentViewLine() : state.activeLine;
+  let lineLabel = '';
+  if (selInfo && selInfo.startLine) {
+    lineLabel =
+      selInfo.endLine && selInfo.endLine !== selInfo.startLine
+        ? `${selInfo.startLine}-${selInfo.endLine}`
+        : `${selInfo.startLine}`;
+  } else if (fallbackLine) {
+    lineLabel = `${fallbackLine}`;
+  }
+  const label = lineLabel ? `${state.file.fileName}:${lineLabel}` : state.file.fileName;
+  const langTag = isFile1CCode(state.file) ? 'bsl' : '';
+  const text = selInfo
+    ? `Файл ${state.file.filePath}${lineLabel ? ` (строки ${lineLabel})` : ''}:\n\`\`\`${langTag}\n${selInfo.text}\n\`\`\``
+    : `Файл ${state.file.filePath}${lineLabel ? `, строка ${lineLabel}` : ''}`;
   try {
     await app.updateModelContext({
       content: [
@@ -2608,8 +2948,9 @@ el.codeScroll.addEventListener('scroll', () => {
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0;
     if (outlineLockedByClick) return;
-    if (!state.file || !state.outline || state.outline.length === 0) return;
-    const topLine = getTopVisibleLine();
+    const activeOutline = state.compareMode === 'orig' ? state.origOutline : state.outline;
+    if (!state.file || !activeOutline || activeOutline.length === 0) return;
+    const topLine = state.compareMode !== 'off' ? getCurrentViewLine() : getTopVisibleLine();
     updateActiveOutlineForLine(topLine, true);
   });
 });
@@ -2664,17 +3005,17 @@ el.codeBody.addEventListener('click', (e) => {
   }
 });
 
-el.codeTable.addEventListener('dblclick', (e) => {
+function handleCodeDoubleClick(e, codeCellSelector) {
   if (e.detail !== 2) return;
   const targetEl = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
-  if (!targetEl || targetEl.closest('.fold-ellipsis')) return;
-  const tdCode = targetEl.closest('.line-code');
-  if (!tdCode) return;
+  if (!targetEl || targetEl.closest('.fold-ellipsis') || targetEl.closest('.fold-diff-badge')) return;
+  const codeCell = targetEl.closest(codeCellSelector);
+  if (!codeCell) return;
 
   const caret = getCaretPoint(e.clientX, e.clientY);
-  if (!caret || !tdCode.contains(caret.node)) return;
+  if (!caret || !codeCell.contains(caret.node)) return;
 
-  const textNodes = collectCodeTextNodes(tdCode);
+  const textNodes = collectCodeTextNodes(codeCell);
   if (textNodes.length === 0) return;
 
   const segments = [];
@@ -2717,7 +3058,10 @@ el.codeTable.addEventListener('dblclick', (e) => {
   range.setEnd(endPos.node, endPos.offset);
   sel.removeAllRanges();
   sel.addRange(range);
-});
+}
+
+el.codeTable.addEventListener('dblclick', (e) => handleCodeDoubleClick(e, '.line-code'));
+el.compareView.addEventListener('dblclick', (e) => handleCodeDoubleClick(e, '.cmp-code'));
 
 let sideFilterTimer = 0;
 el.sideFilter.addEventListener('input', () => {
@@ -2735,6 +3079,7 @@ el.sideFilter.addEventListener('input', () => {
   if (!needServerQuick && !needServerDir) return;
 
   clearTimeout(sideFilterTimer);
+  const seq = ++state.reqSeq.sideFilter;
   sideFilterTimer = setTimeout(async () => {
     const dir = (state.dirListing && state.dirListing.dirPath) || '';
     if (!dir) return;
@@ -2745,10 +3090,12 @@ el.sideFilter.addEventListener('input', () => {
           name: 'find_bsl_files',
           arguments: { dirPath: dir, query: q, limit: 200 },
         });
+        if (seq !== state.reqSeq.sideFilter) return;
         if (!res.isError && res.structuredContent) {
           state.quickFiles = res.structuredContent.files || [];
           state.quickTotal = res.structuredContent.totalFound || state.quickFiles.length;
           state.quickTruncated = Boolean(res.structuredContent.truncated);
+          sortQuickFiles();
           renderSideList();
         }
       } catch {
@@ -2765,13 +3112,22 @@ el.sideFilter.addEventListener('input', () => {
   }, 220);
 });
 
+function getActiveViewMaxLine() {
+  if (state.compareMode === 'orig' && state.compareData && typeof state.compareData.baseContent === 'string') {
+    return Math.max(1, state.compareData.baseContent.replace(/\r\n/g, '\n').split('\n').length);
+  }
+  return Math.max(1, state.file?.lineCount || 1);
+}
+
 function openGotoBar() {
   if (!state.file) return;
+  const maxLine = getActiveViewMaxLine();
+  const curLine = state.compareMode !== 'off' ? getCurrentViewLine() : state.activeLine;
   el.searchBar.classList.add('hidden');
   el.gotoBar.classList.remove('hidden');
-  el.gotoInput.max = String(state.file.lineCount || 1);
-  el.gotoInput.value = state.activeLine ? String(state.activeLine) : '';
-  el.gotoHint.textContent = `1 .. ${state.file.lineCount || 1}`;
+  el.gotoInput.max = String(maxLine);
+  el.gotoInput.value = curLine ? String(curLine) : '';
+  el.gotoHint.textContent = `1 .. ${maxLine}`;
   el.gotoInput.focus();
   el.gotoInput.select();
 }
@@ -2782,7 +3138,7 @@ function closeGotoBar() {
 
 function submitGotoLine() {
   if (!state.file) return;
-  const maxLine = state.file.lineCount || 1;
+  const maxLine = getActiveViewMaxLine();
   const parsed = parseInt(el.gotoInput.value, 10);
   if (Number.isNaN(parsed)) return;
   const clamped = Math.min(maxLine, Math.max(1, parsed));
@@ -2835,20 +3191,43 @@ el.btnDiff.addEventListener('click', () => {
 
 function jumpDiffHunk(delta) {
   if (state.compareMode !== 'off') {
-    const rows = state.compareHunkRows || [];
-    if (rows.length === 0) return;
-    if (state.compareHunkIndex >= 0 && rows[state.compareHunkIndex]) {
-      rows[state.compareHunkIndex].classList.remove('cmp-hunk-focus');
+    const items = state.compareHunkRows || [];
+    if (items.length === 0) return;
+    if (state.compareHunkIndex >= 0 && items[state.compareHunkIndex]) {
+      const prev = items[state.compareHunkIndex];
+      if (prev.row) prev.row.classList.remove('cmp-hunk-focus');
+      if (prev.pairRow) prev.pairRow.classList.remove('cmp-hunk-focus');
     }
     if (state.compareHunkIndex < 0) {
-      state.compareHunkIndex = delta > 0 ? 0 : rows.length - 1;
+      const cur = getCurrentViewLine();
+      if (delta > 0) {
+        const nextIdx = items.findIndex((it) => it.line > cur);
+        state.compareHunkIndex = nextIdx >= 0 ? nextIdx : 0;
+      } else {
+        let prevIdx = items.length - 1;
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (items[i].line < cur) {
+            prevIdx = i;
+            break;
+          }
+        }
+        state.compareHunkIndex = prevIdx;
+      }
     } else {
-      state.compareHunkIndex = (state.compareHunkIndex + delta + rows.length) % rows.length;
+      state.compareHunkIndex = (state.compareHunkIndex + delta + items.length) % items.length;
     }
-    const row = rows[state.compareHunkIndex];
-    row.classList.add('cmp-hunk-focus');
-    row.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    setStatus(`Изменение ${state.compareHunkIndex + 1} / ${rows.length}`);
+    const item = items[state.compareHunkIndex];
+    if (item.row) item.row.classList.add('cmp-hunk-focus');
+    if (item.pairRow) item.pairRow.classList.add('cmp-hunk-focus');
+    if (item.row) item.row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    const paneLeft = el.compareView.querySelector('.cmp-pane-left');
+    const paneRight = el.compareView.querySelector('.cmp-pane-right');
+    if (paneLeft && paneRight) {
+      requestAnimationFrame(() => {
+        paneLeft.scrollTop = paneRight.scrollTop;
+      });
+    }
+    setStatus(`Изменение ${state.compareHunkIndex + 1} / ${items.length}`);
     return;
   }
 
@@ -2940,22 +3319,38 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Ctrl+A вне полей ввода выделяет только код модуля (без панелей интерфейса),
-  // а Ctrl+C после него копирует полный исходник модуля включая свернутые блоки
+  // Ctrl+A вне полей ввода выделяет только код модуля (в обычном просмотре или Было),
+  // а Ctrl+C после него копирует полный исходник включая свернутые блоки.
+  // В режимах Встроенно/Рядом не перехватываем Ctrl+A на скрытый #codeTable.
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'KeyA') {
     const activeTag = (document.activeElement?.tagName || '').toLowerCase();
-    if (activeTag !== 'input' && activeTag !== 'textarea' && state.file && el.codeBody.rows.length > 0) {
-      e.preventDefault();
-      const sel = window.getSelection ? window.getSelection() : null;
-      if (sel) {
-        const range = document.createRange();
-        range.selectNodeContents(el.codeBody);
-        allCodeSelected = true;
-        ignoreNextSelectionChange = true;
-        sel.removeAllRanges();
-        sel.addRange(range);
+    if (activeTag !== 'input' && activeTag !== 'textarea' && state.file) {
+      if (state.compareMode === 'orig' && el.compareView) {
+        e.preventDefault();
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(el.compareView);
+          allCodeSelectedMode = 'orig';
+          ignoreNextSelectionChange = true;
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        return;
       }
-      return;
+      if (state.compareMode === 'off' && el.codeBody.rows.length > 0) {
+        e.preventDefault();
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(el.codeBody);
+          allCodeSelectedMode = 'current';
+          ignoreNextSelectionChange = true;
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        return;
+      }
     }
   }
 
@@ -3034,7 +3429,11 @@ app.ontoolresult = (result) => {
 };
 
 app.onhostcontextchanged = (ctx) => {
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.theme) {
+    state.hostTheme = ctx.theme === 'dark' ? 'dark' : 'light';
+    applyDocumentTheme(ctx.theme);
+    applyPrefsToDom();
+  }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
@@ -3043,7 +3442,11 @@ async function init() {
   try {
     await app.connect();
     const ctx = app.getHostContext();
-    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.theme) {
+      state.hostTheme = ctx.theme === 'dark' ? 'dark' : 'light';
+      applyDocumentTheme(ctx.theme);
+      applyPrefsToDom();
+    }
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     const caps = app.getHostCapabilities();
     if (caps?.updateModelContext) {

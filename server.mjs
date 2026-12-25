@@ -44,40 +44,166 @@ const SKIP_DIRS = new Set([
   'dist',
 ]);
 
+// Скрытые проектные каталоги, которые показываются во вкладке Папка
+const VISIBLE_DOT_DIRS = new Set(['.claude', '.agents', '.gemini']);
+
+// Допустимые текстовые расширения для чтения и сравнения (бинарные и системные файлы отклоняются)
+const ALLOWED_TEXT_EXTS = new Set(['.bsl', '.os', '.xml', '.md', '.txt', '.json']);
+const CODE_1C_EXTS = new Set(['.bsl', '.os']);
+
+// Ограничения серверных кешей в памяти
+const MAX_SESSION_SNAPSHOT_FILES = 50;
+const MAX_SESSION_SNAPSHOT_BYTES = 30 * 1024 * 1024;
+const MAX_GIT_CACHE_ENTRIES = 500;
+
+const ALLOWED_THEMES = new Set(['auto', 'configurator', 'dark']);
+const ALLOWED_FONTS = new Set(['consolas', 'courier', 'cascadia', 'jetbrains', 'system']);
+const ALLOWED_COMPARE_LAYOUTS = new Set(['inline', 'side', 'orig']);
+
+// Технические префиксы, которые не считаются ключами задач Jira (UTF-8, WIN-64, ISO-8859, API-2 и т. д.)
+const TECH_PREFIXES = new Set([
+  'UTF', 'WIN', 'ISO', 'API', 'HTTP', 'HTTPS', 'SQL', 'XML', 'JSON', 'HTML', 'CSS',
+  'XDTO', 'WS', 'BSL', 'EDT', 'GIT', 'MCP', 'SDK', 'CLI', 'TCP', 'UDP', 'TLS', 'SSL',
+  'SHA', 'MD', 'CP', 'KOI', 'DOS', 'MAC', 'ARM', 'X86', 'AMD', 'CPU', 'GPU', 'RAM',
+  'RFC', 'ANSI', 'ASCII', 'OEM', 'BOM', 'CRLF', 'LF', 'PDF', 'PNG', 'JPG', 'SVG',
+]);
+
+// Проверяет, является ли имя папки кодом задачи/эпика (например, PROJ-123, CRMDK-10901)
+export function isTaskFolderName(name) {
+  if (typeof name !== 'string' || !name) return false;
+  const m = name.match(/^([A-ZА-Я]{2,16})-(\d+)(?:$|[^0-9])/);
+  if (!m) return false;
+  if (TECH_PREFIXES.has(m[1])) return false;
+  return true;
+}
+
+export function isAllowedTextFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return false;
+  const ext = path.extname(filePath).toLowerCase();
+  return Boolean(ext && ALLOWED_TEXT_EXTS.has(ext));
+}
+
+export function is1CCodeFile(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  return CODE_1C_EXTS.has(ext);
+}
+
+// Единая нормализация переводов строк (\r\n и одиночный \r -> \n) для консистентного diff и статусов
+export function normalizeLineEndings(text) {
+  return String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+// Канонизирует путь с учетом реального регистра файловой системы (критично для Git на Windows)
+export function canonicalizePath(inputPath) {
+  const resolved = path.resolve(inputPath);
+  try {
+    return typeof fs.realpathSync.native === 'function'
+      ? fs.realpathSync.native(resolved)
+      : fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+// Атомарная запись файла через временный файл в том же каталоге + rename
+function writeFileAtomicSync(targetPath, content) {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Игнорируем ошибку удаления временного файла
+    }
+    throw err;
+  }
+}
+
+const DEFAULT_PREFS = Object.freeze({
+  theme: 'configurator',
+  highlightQueries: true,
+  fontFamily: 'consolas',
+  fontSize: 13,
+  lineHeight: 1.25,
+  foldCommentsOnOpen: true,
+  showDiff: true,
+  diffBaseDir: 'auto',
+  compareLayout: 'inline',
+  wordWrap: false,
+  bslOnly: true,
+  sidebarWidth: 260,
+  rootDir: '',
+  lastDir: '',
+  lastFile: '',
+});
+
+// Валидирует и приводит объект настроек к допустимым типам и диапазонам
+export function sanitizePrefs(raw, base = DEFAULT_PREFS) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const next = { ...DEFAULT_PREFS, ...base };
+
+  if (typeof src.theme === 'string' && ALLOWED_THEMES.has(src.theme)) {
+    next.theme = src.theme;
+  }
+  if (typeof src.fontFamily === 'string' && ALLOWED_FONTS.has(src.fontFamily)) {
+    next.fontFamily = src.fontFamily;
+  }
+  if (src.fontSize !== undefined && Number.isFinite(Number(src.fontSize))) {
+    next.fontSize = Math.max(10, Math.min(22, Math.round(Number(src.fontSize))));
+  }
+  if (src.lineHeight !== undefined && Number.isFinite(Number(src.lineHeight))) {
+    const lh = Number(src.lineHeight);
+    if (lh >= 1.0 && lh <= 2.2) {
+      next.lineHeight = Math.round(lh * 100) / 100;
+    }
+  }
+  if (src.sidebarWidth !== undefined && Number.isFinite(Number(src.sidebarWidth))) {
+    next.sidebarWidth = Math.max(180, Math.min(720, Math.round(Number(src.sidebarWidth))));
+  }
+  if (typeof src.compareLayout === 'string' && ALLOWED_COMPARE_LAYOUTS.has(src.compareLayout)) {
+    next.compareLayout = src.compareLayout;
+  }
+  if (typeof src.diffBaseDir === 'string') {
+    const trimmed = src.diffBaseDir.trim();
+    next.diffBaseDir = trimmed || 'auto';
+  }
+  for (const flag of ['highlightQueries', 'foldCommentsOnOpen', 'showDiff', 'wordWrap', 'bslOnly']) {
+    if (typeof src[flag] === 'boolean') {
+      next[flag] = src[flag];
+    }
+  }
+  for (const pathField of ['rootDir', 'lastDir', 'lastFile']) {
+    if (typeof src[pathField] === 'string') {
+      next[pathField] = src[pathField].trim();
+    }
+  }
+  return next;
+}
+
 function loadPrefs() {
-  const defaults = {
-    theme: 'configurator',
-    highlightQueries: true,
-    fontFamily: 'consolas',
-    fontSize: 13,
-    lineHeight: 1.25,
-    foldCommentsOnOpen: true,
-    showDiff: true,
-    diffBaseDir: 'auto',
-    compareLayout: 'inline',
-    wordWrap: false,
-    bslOnly: true,
-    sidebarWidth: 260,
-    lastDir: '',
-    lastFile: '',
-  };
   try {
     if (fs.existsSync(PREFS_FILE)) {
       const raw = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
-      return { ...defaults, ...raw };
+      return sanitizePrefs(raw, DEFAULT_PREFS);
     }
   } catch {
     // Используем настройки по умолчанию при ошибке чтения
   }
-  return defaults;
+  return { ...DEFAULT_PREFS };
 }
 
 function savePrefs(patch) {
   const current = loadPrefs();
-  const next = { ...current, ...patch };
+  const next = sanitizePrefs(patch, current);
+  if (JSON.stringify(next) === JSON.stringify(current)) {
+    return current;
+  }
   try {
-    fs.mkdirSync(CONFIG.dataDir, { recursive: true });
-    fs.writeFileSync(PREFS_FILE, JSON.stringify(next, null, 2), 'utf8');
+    writeFileAtomicSync(PREFS_FILE, JSON.stringify(next, null, 2));
   } catch {
     // Ошибка сохранения настроек не должна ломать просмотр
   }
@@ -92,7 +218,101 @@ const CONFIG_SUBDIRS = [
   'InformationRegisters',
   'Reports',
   'AccumulationRegisters',
+  'ChartsOfCharacteristicTypes',
+  'Enums',
+  'AccountingRegisters',
+  'CalculationRegisters',
+  'ChartsOfAccounts',
+  'HTTPServices',
+  'WebServices',
+  'ScheduledJobs',
+  'EventSubscriptions',
+  'CommonForms',
+  'CommonCommands',
+  'BusinessProcesses',
+  'Tasks',
+  'ExchangePlans',
+  'Constants',
+  'DocumentJournals',
 ];
+
+// Распознает корень конфигурации 1С (XML-выгрузка или проект 1C:EDT) внутри заданного каталога
+export function detectConfigRoot(dirPath) {
+  if (!dirPath) return null;
+  const resolved = path.resolve(dirPath);
+  const candidates = [
+    {
+      marker: path.join(resolved, 'src', 'cf', 'src', 'Configuration', 'Configuration.mdo'),
+      configRoot: path.join(resolved, 'src', 'cf', 'src'),
+      format: 'edt',
+      labelSuffix: 'src/cf/src',
+    },
+    {
+      marker: path.join(resolved, 'src', 'cf', 'Configuration.xml'),
+      configRoot: path.join(resolved, 'src', 'cf'),
+      format: 'xml',
+      labelSuffix: 'src/cf',
+    },
+    {
+      marker: path.join(resolved, 'src', 'Configuration', 'Configuration.mdo'),
+      configRoot: path.join(resolved, 'src'),
+      format: 'edt',
+      labelSuffix: 'src (EDT)',
+    },
+    {
+      marker: path.join(resolved, 'Configuration', 'Configuration.mdo'),
+      configRoot: resolved,
+      format: 'edt',
+      labelSuffix: '',
+    },
+    {
+      marker: path.join(resolved, 'Configuration.xml'),
+      configRoot: resolved,
+      format: 'xml',
+      labelSuffix: '',
+    },
+  ];
+
+  for (const c of candidates) {
+    if (fs.existsSync(c.marker)) {
+      return { configRoot: c.configRoot, format: c.format, labelSuffix: c.labelSuffix };
+    }
+  }
+  // Запасной вариант: каталог src/cf без Configuration.xml, но с каталогами метаданных
+  const srcCf = path.join(resolved, 'src', 'cf');
+  if (fs.existsSync(srcCf)) {
+    try {
+      if (fs.statSync(srcCf).isDirectory()) {
+        return { configRoot: srcCf, format: 'xml', labelSuffix: 'src/cf' };
+      }
+    } catch {
+      // Игнорируем недоступный каталог
+    }
+  }
+  return null;
+}
+
+// Проверяет, находится ли файл внутри любого проекта конфигурации 1С (XML или 1C:EDT)
+export function isInsideConfigOrEdtProject(filePath) {
+  if (!filePath) return false;
+  let cur = path.resolve(filePath);
+  try {
+    if (fs.existsSync(cur) && fs.statSync(cur).isFile()) cur = path.dirname(cur);
+  } catch {
+    cur = path.dirname(cur);
+  }
+  while (true) {
+    if (
+      fs.existsSync(path.join(cur, 'Configuration.xml')) ||
+      fs.existsSync(path.join(cur, 'Configuration', 'Configuration.mdo'))
+    ) {
+      return true;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
 
 function isUsableWorkspaceDir(dirPath) {
   if (!dirPath) return false;
@@ -115,7 +335,7 @@ function isUsableWorkspaceDir(dirPath) {
   return true;
 }
 
-function inferWorkspaceRootFromPath(inputPath) {
+export function inferWorkspaceRootFromPath(inputPath) {
   if (!inputPath || !fs.existsSync(inputPath)) return '';
   let cur = path.resolve(inputPath);
   try {
@@ -137,20 +357,17 @@ function inferWorkspaceRootFromPath(inputPath) {
   // 1. Самая верхняя папка формата эпика/задачи (KEY-1234) -> ее родитель является корнем рабочего пространства
   for (let i = 1; i < chain.length; i++) {
     const base = path.basename(chain[i]);
-    if (/^[A-ZА-Я]+-\d+/i.test(base)) {
+    if (isTaskFolderName(base)) {
       const wsRoot = chain[i - 1];
       if (isUsableWorkspaceDir(wsRoot)) return wsRoot;
       return chain[i];
     }
   }
 
-  // 2. Если в пути есть выгрузка конфигурации 1С (src/cf или Configuration.xml)
+  // 2. Если в пути есть выгрузка конфигурации 1С (XML или 1C:EDT)
   for (let i = 1; i < chain.length; i++) {
     const dir = chain[i];
-    if (
-      fs.existsSync(path.join(dir, 'src', 'cf')) ||
-      fs.existsSync(path.join(dir, 'Configuration.xml'))
-    ) {
+    if (detectConfigRoot(dir)) {
       const parent = chain[i - 1];
       const grandParent = i >= 2 ? chain[i - 2] : parent;
       if (grandParent !== parent && isUsableWorkspaceDir(parent)) {
@@ -171,6 +388,7 @@ function inferWorkspaceRootFromPath(inputPath) {
       baseLow === 'commands' ||
       baseLow === 'code' ||
       baseLow === 'inserts' ||
+      baseLow === 'configuration' ||
       META_DIR_MAP[base]
     ) {
       cur = chain[i - 1];
@@ -179,20 +397,27 @@ function inferWorkspaceRootFromPath(inputPath) {
   return cur;
 }
 
-function resolveRootDir(prefs, hintPath = '') {
+export function resolveRootDir(prefs, hintPath = '') {
   if (CONFIG.root && fs.existsSync(CONFIG.root)) {
     return path.resolve(CONFIG.root);
   }
   if (prefs?.rootDir && fs.existsSync(prefs.rootDir)) {
     return path.resolve(prefs.rootDir);
   }
+  // При передаче существующего hintPath вычисляем корень от него с приоритетом над process.cwd()
+  if (hintPath && fs.existsSync(hintPath)) {
+    const inferredHint = inferWorkspaceRootFromPath(hintPath);
+    if (inferredHint && fs.existsSync(inferredHint)) {
+      return inferredHint;
+    }
+  }
   const cwd = process.cwd();
   if (isUsableWorkspaceDir(cwd)) {
     return path.resolve(cwd);
   }
-  const inferred = inferWorkspaceRootFromPath(hintPath || prefs?.lastDir || prefs?.lastFile || '');
-  if (inferred && fs.existsSync(inferred)) {
-    return inferred;
+  const inferredLast = inferWorkspaceRootFromPath(prefs?.lastDir || prefs?.lastFile || '');
+  if (inferredLast && fs.existsSync(inferredLast)) {
+    return inferredLast;
   }
   return os.homedir();
 }
@@ -210,7 +435,7 @@ function appendConfigSubdirs(configItems, baseDir) {
 const folderHierarchyCache = new Map();
 const FOLDER_CACHE_TTL_MS = 5000;
 
-// Возвращает единый иерархический список папок (эпики + их подзадачи, выгрузки конфигурации 1С, остальные папки)
+// Возвращает единый иерархический список папок (эпики + их подзадачи, выгрузки конфигурации 1С/EDT, остальные папки)
 function getFolderHierarchy(rootDirInput) {
   const rootDir = path.resolve(rootDirInput || resolveRootDir(loadPrefs()));
   const cacheKey = rootDir.toLowerCase();
@@ -223,24 +448,19 @@ function getFolderHierarchy(rootDirInput) {
   const otherDirs = [];
 
   if (fs.existsSync(rootDir)) {
-    // Если сам корень является репозиторием конфигурации 1С
-    const rootSrcCf = path.join(rootDir, 'src', 'cf');
-    if (fs.existsSync(rootSrcCf)) {
+    // Если сам корень является репозиторием конфигурации 1С или проектом 1C:EDT
+    const rootCfg = detectConfigRoot(rootDir);
+    if (rootCfg) {
+      const lbl = rootCfg.labelSuffix
+        ? `${path.basename(rootDir)} / ${rootCfg.labelSuffix}`
+        : path.basename(rootDir);
       configItems.push({
-        label: `${path.basename(rootDir)} / src/cf`,
-        path: rootSrcCf,
+        label: lbl,
+        path: rootCfg.configRoot,
         group: 'config',
         level: 0,
       });
-      appendConfigSubdirs(configItems, rootSrcCf);
-    } else if (fs.existsSync(path.join(rootDir, 'Configuration.xml'))) {
-      configItems.push({
-        label: path.basename(rootDir),
-        path: rootDir,
-        group: 'config',
-        level: 0,
-      });
-      appendConfigSubdirs(configItems, rootDir);
+      appendConfigSubdirs(configItems, rootCfg.configRoot);
     }
 
     let entries = [];
@@ -254,17 +474,17 @@ function getFolderHierarchy(rootDirInput) {
     for (const ent of entries) {
       if (!ent.isDirectory() || ent.name.startsWith('.') || SKIP_DIRS.has(ent.name)) continue;
       const fullPath = path.join(rootDir, ent.name);
-      if (/^[A-ZА-Я]+-\d+/i.test(ent.name)) {
+      if (isTaskFolderName(ent.name)) {
         epicDirs.push({ name: ent.name, path: fullPath });
-      } else if (fs.existsSync(path.join(fullPath, 'src', 'cf'))) {
-        const cfPath = path.join(fullPath, 'src', 'cf');
-        configItems.push({ label: `${ent.name} / src/cf`, path: cfPath, group: 'config', level: 0 });
-        appendConfigSubdirs(configItems, cfPath);
-      } else if (fs.existsSync(path.join(fullPath, 'Configuration.xml'))) {
-        configItems.push({ label: ent.name, path: fullPath, group: 'config', level: 0 });
-        appendConfigSubdirs(configItems, fullPath);
       } else {
-        otherDirs.push({ label: ent.name, path: fullPath, group: 'other', level: 0 });
+        const subCfg = detectConfigRoot(fullPath);
+        if (subCfg) {
+          const lbl = subCfg.labelSuffix ? `${ent.name} / ${subCfg.labelSuffix}` : ent.name;
+          configItems.push({ label: lbl, path: subCfg.configRoot, group: 'config', level: 0 });
+          appendConfigSubdirs(configItems, subCfg.configRoot);
+        } else {
+          otherDirs.push({ label: ent.name, path: fullPath, group: 'other', level: 0 });
+        }
       }
     }
 
@@ -405,6 +625,9 @@ function describe1CModule(filePath) {
   if (!moduleTitle) {
     if (MODULE_NAME_MAP[lowBase]) {
       moduleTitle = MODULE_NAME_MAP[lowBase];
+      if (!objectTitle && ROOT_CONFIG_MODULES.has(lowBase)) {
+        objectTitle = 'Конфигурация';
+      }
     } else if (
       lowBase === 'module.bsl' &&
       parts.length >= 4 &&
@@ -429,8 +652,50 @@ function describe1CModule(filePath) {
   };
 }
 
-// Снимки исходного содержимого файлов в рамках сессии (для подсветки правок вне Git)
+// Ограниченный LRU-кеш снимков содержимого файлов в рамках сессии (лимит по числу и общему объему)
 const sessionSnapshots = new Map();
+let sessionSnapshotsTotalBytes = 0;
+
+function getSessionSnapshot(key) {
+  if (!sessionSnapshots.has(key)) return undefined;
+  const entry = sessionSnapshots.get(key);
+  sessionSnapshots.delete(key);
+  sessionSnapshots.set(key, entry);
+  return entry.text;
+}
+
+function setSessionSnapshot(key, text) {
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes > MAX_SESSION_SNAPSHOT_BYTES) return;
+  if (sessionSnapshots.has(key)) {
+    const prev = sessionSnapshots.get(key);
+    sessionSnapshotsTotalBytes -= prev.bytes;
+    sessionSnapshots.delete(key);
+  }
+  while (
+    sessionSnapshots.size >= MAX_SESSION_SNAPSHOT_FILES ||
+    sessionSnapshotsTotalBytes + bytes > MAX_SESSION_SNAPSHOT_BYTES
+  ) {
+    const oldestKey = sessionSnapshots.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = sessionSnapshots.get(oldestKey);
+    sessionSnapshotsTotalBytes -= oldest.bytes;
+    sessionSnapshots.delete(oldestKey);
+  }
+  sessionSnapshots.set(key, { text, bytes });
+  sessionSnapshotsTotalBytes += bytes;
+}
+
+function setBoundedMap(map, key, value, maxSize = MAX_GIT_CACHE_ENTRIES) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
 // Зарегистрированные из чата базовые каталоги (dir -> string[]) и явные эталоны файлов (file -> basePath)
 const dirBaseDirsMap = new Map();
 const fileBasePathMap = new Map();
@@ -474,11 +739,21 @@ function saveDiffBasesToDisk() {
       dirs: Object.fromEntries(dirEntries),
       files: Object.fromEntries(fileEntries),
     };
-    fs.mkdirSync(CONFIG.dataDir, { recursive: true });
-    fs.writeFileSync(DIFF_BASES_FILE, JSON.stringify(data, null, 2), 'utf8');
+    writeFileAtomicSync(DIFF_BASES_FILE, JSON.stringify(data, null, 2));
     diffBasesMtimeMs = fs.statSync(DIFF_BASES_FILE).mtimeMs;
   } catch {
     // Ошибка записи кеша эталонов не должна ломать просмотр
+  }
+}
+
+function clearDiffBases() {
+  dirBaseDirsMap.clear();
+  fileBasePathMap.clear();
+  try {
+    writeFileAtomicSync(DIFF_BASES_FILE, JSON.stringify({ dirs: {}, files: {} }, null, 2));
+    diffBasesMtimeMs = fs.statSync(DIFF_BASES_FILE).mtimeMs;
+  } catch {
+    // Игнорируем ошибку сброса кеша эталонов
   }
 }
 
@@ -503,13 +778,94 @@ const EXTRA_1C_META_DIRS = new Set([
   'IntegrationServices',
 ]);
 
-// Извлекает относительный путь внутри структуры выгрузки метаданных 1С (начиная с DataProcessors/, CommonModules/ и т. д.)
-function extract1CMetaRelPath(resolvedPath) {
+const ROOT_CONFIG_MODULES = new Set([
+  'sessionmodule.bsl',
+  'managedapplicationmodule.bsl',
+  'ordinaryapplicationmodule.bsl',
+  'externalconnectionmodule.bsl',
+]);
+
+// Преобразует относительный путь модуля 1С между форматами XML-выгрузки Конфигуратора (Ext/) и 1C:EDT
+export function buildMetaRelVariants(metaRel) {
+  if (!metaRel) return [];
+  const norm = metaRel.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = norm.split('/');
+  const variants = new Set([norm]);
+
+  // Корневые модули конфигурации: Ext/SessionModule.bsl <-> Configuration/SessionModule.bsl
+  if (parts.length === 2 && ROOT_CONFIG_MODULES.has(parts[1].toLowerCase())) {
+    if (parts[0].toLowerCase() === 'ext') {
+      variants.add(`Configuration/${parts[1]}`);
+    } else if (parts[0].toLowerCase() === 'configuration') {
+      variants.add(`Ext/${parts[1]}`);
+    }
+    return Array.from(variants).map((v) => v.split('/').join(path.sep));
+  }
+
+  // Общие формы: CommonForms/<Форма>/Ext/Form/Module.bsl <-> CommonForms/<Форма>/Module.bsl
+  if (parts[0] === 'CommonForms' && parts.length >= 3) {
+    const formName = parts[1];
+    const file = parts[parts.length - 1];
+    variants.add(`CommonForms/${formName}/Ext/Form/${file}`);
+    variants.add(`CommonForms/${formName}/${file}`);
+    return Array.from(variants).map((v) => v.split('/').join(path.sep));
+  }
+
+  // Общие команды: CommonCommands/<Команда>/Ext/CommandModule.bsl <-> CommonCommands/<Команда>/CommandModule.bsl
+  if (parts[0] === 'CommonCommands' && parts.length >= 3) {
+    const cmdName = parts[1];
+    const file = parts[parts.length - 1];
+    variants.add(`CommonCommands/${cmdName}/Ext/${file}`);
+    variants.add(`CommonCommands/${cmdName}/${file}`);
+    return Array.from(variants).map((v) => v.split('/').join(path.sep));
+  }
+
+  // Формы объектов: <Тип>/<Объект>/Forms/<Форма>/Ext/Form/Module.bsl <-> <Тип>/<Объект>/Forms/<Форма>/Module.bsl
+  const formsIdx = parts.indexOf('Forms');
+  if (formsIdx >= 2 && parts[formsIdx + 1]) {
+    const prefix = parts.slice(0, formsIdx + 2).join('/');
+    const file = parts[parts.length - 1];
+    variants.add(`${prefix}/Ext/Form/${file}`);
+    variants.add(`${prefix}/${file}`);
+    return Array.from(variants).map((v) => v.split('/').join(path.sep));
+  }
+
+  // Команды объектов: <Тип>/<Объект>/Commands/<Команда>/Ext/CommandModule.bsl <-> .../CommandModule.bsl
+  const cmdsIdx = parts.indexOf('Commands');
+  if (cmdsIdx >= 2 && parts[cmdsIdx + 1]) {
+    const prefix = parts.slice(0, cmdsIdx + 2).join('/');
+    const file = parts[parts.length - 1];
+    variants.add(`${prefix}/Ext/${file}`);
+    variants.add(`${prefix}/${file}`);
+    return Array.from(variants).map((v) => v.split('/').join(path.sep));
+  }
+
+  // Обычные модули объектов и общие модули: <Тип>/<Объект>/Ext/<Модуль>.bsl <-> <Тип>/<Объект>/<Модуль>.bsl
+  if (parts.length >= 3) {
+    const prefix = `${parts[0]}/${parts[1]}`;
+    const file = parts[parts.length - 1];
+    variants.add(`${prefix}/Ext/${file}`);
+    variants.add(`${prefix}/${file}`);
+  }
+
+  return Array.from(variants).map((v) => v.split('/').join(path.sep));
+}
+
+// Извлекает относительный путь внутри структуры метаданных 1С (включая корневые модули конфигурации)
+export function extract1CMetaRelPath(resolvedPath) {
   const parts = resolvedPath.split(/[\\/]+/);
   for (let i = 0; i < parts.length - 1; i++) {
     if (META_DIR_MAP[parts[i]] || EXTRA_1C_META_DIRS.has(parts[i])) {
       return parts.slice(i).join(path.sep);
     }
+  }
+  const baseName = parts[parts.length - 1] || '';
+  const parentName = parts.length >= 2 ? parts[parts.length - 2] : '';
+  if (
+    ROOT_CONFIG_MODULES.has(baseName.toLowerCase()) &&
+    (parentName.toLowerCase() === 'ext' || parentName.toLowerCase() === 'configuration')
+  ) {
+    return path.join(parentName, baseName);
   }
   return '';
 }
@@ -523,6 +879,10 @@ function formatBaseLabel(basePath, baseDirUsed = '') {
       const repo = path.basename(path.dirname(path.dirname(clean)));
       return `${repo}/src/cf`;
     }
+    if (base.toLowerCase() === 'src' && parent.toLowerCase() === 'cf') {
+      const repo = path.basename(path.dirname(path.dirname(path.dirname(clean))));
+      return `${repo}/src/cf/src`;
+    }
     if (base.toLowerCase() === 'code' && parent) {
       return parent;
     }
@@ -534,8 +894,19 @@ function formatBaseLabel(basePath, baseDirUsed = '') {
 
 // Возвращает список базовых эталонных файлов для сравнения в порядке приоритета
 // (явный basePath -> ручной diffBaseDir -> baseDirs из чата -> автопоиск конфигурации)
-function resolveBaseFile(resolvedPath, prefs) {
+export function resolveBaseFile(resolvedPath, prefs) {
   syncDiffBasesFromDisk();
+  const prefBaseDir = typeof prefs?.diffBaseDir === 'string' ? prefs.diffBaseDir.trim() : 'auto';
+  // В режиме "none" (Отключено) не возвращаем никакие внешние файловые эталоны, включая explicitBase
+  if (prefBaseDir === 'none') {
+    return {
+      basePath: '',
+      baseLabel: '',
+      bases: [],
+      hadBaseDirs: false,
+    };
+  }
+
   const lowPath = resolvedPath.toLowerCase();
   const bases = [];
   const seenBasePaths = new Set();
@@ -562,16 +933,6 @@ function resolveBaseFile(resolvedPath, prefs) {
   const explicitBase = fileBasePathMap.get(lowPath);
   if (explicitBase) {
     pushFoundBase(explicitBase);
-  }
-
-  const prefBaseDir = typeof prefs?.diffBaseDir === 'string' ? prefs.diffBaseDir.trim() : 'auto';
-  if (prefBaseDir === 'none') {
-    return {
-      basePath: bases[0]?.path || '',
-      baseLabel: bases[0]?.label || '',
-      bases,
-      hadBaseDirs: bases.length > 0,
-    };
   }
 
   const candidateDirs = [];
@@ -604,38 +965,42 @@ function resolveBaseFile(resolvedPath, prefs) {
     }
   }
 
-  // 4. Автопоиск выгрузки конфигурации 1С (src/cf / Configuration.xml) в рабочем пространстве (в режиме auto)
-  // Если открыт файл уже внутри самой выгрузки конфигурации (и для него не задан ручной/чатовый эталон),
-  // не сравниваем его с другими случайными папками конфигурации в рабочем пространстве.
+  // 4. Автопоиск выгрузки конфигурации 1С (XML / EDT) в рабочем пространстве (в режиме auto).
+  // Если файл уже лежит внутри какого-либо проекта конфигурации или EDT (в том числе вне rootDir),
+  // не подставляем чужие конфигурации и не выставляем ложный статус "Новый модуль".
   if (prefBaseDir === 'auto' || !prefBaseDir) {
-    const rootDir = resolveRootDir(prefs, resolvedPath);
-    const folders = getFolderHierarchy(rootDir);
-    const configFolders = folders.filter((f) => f.group === 'config' && f.level === 0);
-    const isInsideAnyConfig = configFolders.some((f) => {
-      const cfgLow = path.resolve(f.path).toLowerCase();
-      return lowPath === cfgLow || lowPath.startsWith(cfgLow + path.sep);
-    });
-    if (!isInsideAnyConfig) {
-      for (const f of configFolders) {
-        pushBaseDir(f.path);
+    if (!isInsideConfigOrEdtProject(resolvedPath)) {
+      const rootDir = resolveRootDir(prefs, resolvedPath);
+      const folders = getFolderHierarchy(rootDir);
+      const configFolders = folders.filter((f) => f.group === 'config' && f.level === 0);
+      const isInsideAnyConfig = configFolders.some((f) => {
+        const cfgLow = path.resolve(f.path).toLowerCase();
+        return lowPath === cfgLow || lowPath.startsWith(cfgLow + path.sep);
+      });
+      if (!isInsideAnyConfig) {
+        for (const f of configFolders) {
+          pushBaseDir(f.path);
+        }
       }
     }
   }
 
   const metaRel = extract1CMetaRelPath(resolvedPath);
+  const metaVariants = buildMetaRelVariants(metaRel);
   let checkedExternalBaseDirs = 0;
 
   for (const cand of candidateDirs) {
-    // Не сравниваем каталог с самим собой (например, файл открыт напрямую в CRMDK-git/src/cf)
     const candLow = cand.dir.toLowerCase();
     if (lowPath.startsWith(candLow + path.sep)) continue;
     checkedExternalBaseDirs++;
 
     const relCandidates = [];
-    if (metaRel) {
-      relCandidates.push(metaRel);
-      relCandidates.push(path.join('code', metaRel));
-      relCandidates.push(path.join('src', 'cf', metaRel));
+    for (const mv of metaVariants) {
+      relCandidates.push(mv);
+      relCandidates.push(path.join('code', mv));
+      relCandidates.push(path.join('src', mv));
+      relCandidates.push(path.join('src', 'cf', mv));
+      relCandidates.push(path.join('src', 'cf', 'src', mv));
     }
     if (cand.relRoot) {
       const fromDir = path.relative(cand.relRoot, resolvedPath);
@@ -666,7 +1031,7 @@ function parseUnifiedDiffHunks(diffText) {
   const added = [];
   const modified = [];
   const deletedAfter = [];
-  const lines = String(diffText || '').split(/\r?\n/);
+  const lines = normalizeLineEndings(diffText).split('\n');
   const hunkRe = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
   for (const ln of lines) {
@@ -683,7 +1048,8 @@ function parseUnifiedDiffHunks(diffText) {
       for (let i = 0; i < common; i++) modified.push(newStart + i);
       for (let i = common; i < newCount; i++) added.push(newStart + i);
     } else if (oldCount > 0 && newCount === 0) {
-      deletedAfter.push(Math.max(1, newStart));
+      // newStart === 0 означает удаление строк перед 1-й строкой файла
+      deletedAfter.push(Math.max(0, newStart));
     }
   }
   return { added, modified, deletedAfter };
@@ -692,58 +1058,107 @@ function parseUnifiedDiffHunks(diffText) {
 // Максимальный размер файла для расчета diff и режима Сравнить (2 МБ)
 const MAX_DIFF_SIZE_BYTES = 2 * 1024 * 1024;
 
-// Кеш поиска корня Git-репозитория и результатов git diff / untracked по (mtime, size, HEAD/index)
+// Кеш поиска корня Git-репозитория и результатов git diff / untracked по (mtime, size, HEAD/index/ref)
 const gitRootCache = new Map();
 const gitDiffCache = new Map();
 const gitUntrackedCache = new Map();
 
 function findGitRoot(filePath) {
-  let cur = path.dirname(path.resolve(filePath));
+  let cur = path.dirname(canonicalizePath(filePath));
   const visited = [];
   while (true) {
     const low = cur.toLowerCase();
     if (gitRootCache.has(low)) {
       const found = gitRootCache.get(low);
-      for (const v of visited) gitRootCache.set(v, found);
+      for (const v of visited) setBoundedMap(gitRootCache, v, found);
       return found;
     }
     visited.push(low);
     if (fs.existsSync(path.join(cur, '.git'))) {
-      for (const v of visited) gitRootCache.set(v, cur);
-      return cur;
+      const canonRoot = canonicalizePath(cur);
+      for (const v of visited) setBoundedMap(gitRootCache, v, canonRoot);
+      return canonRoot;
     }
     const parent = path.dirname(cur);
     if (parent === cur) {
-      for (const v of visited) gitRootCache.set(v, '');
+      for (const v of visited) setBoundedMap(gitRootCache, v, '');
       return '';
     }
     cur = parent;
   }
 }
 
-function getGitRepoStamp(gitRoot) {
+// Разрешает реальный gitDir и commonDir (включая Git worktree и submodule, где .git - текстовый файл)
+export function resolveGitDirs(gitRoot) {
+  const dotGit = path.join(gitRoot, '.git');
   try {
-    const headStat = fs.statSync(path.join(gitRoot, '.git', 'HEAD'));
-    let idxMtime = 0;
-    try {
-      idxMtime = fs.statSync(path.join(gitRoot, '.git', 'index')).mtimeMs;
-    } catch {
-      // Игнорируем отсутствие index
+    const st = fs.statSync(dotGit);
+    if (st.isDirectory()) {
+      return { gitDir: dotGit, commonDir: dotGit };
     }
-    return `${headStat.mtimeMs}:${idxMtime}`;
+    if (st.isFile()) {
+      const content = fs.readFileSync(dotGit, 'utf8').trim();
+      const m = content.match(/^gitdir:\s*(.+)$/im);
+      if (m) {
+        const gitDir = path.resolve(gitRoot, m[1].trim());
+        let commonDir = gitDir;
+        const commonFile = path.join(gitDir, 'commondir');
+        if (fs.existsSync(commonFile)) {
+          const relCommon = fs.readFileSync(commonFile, 'utf8').trim();
+          if (relCommon) commonDir = path.resolve(gitDir, relCommon);
+        }
+        return { gitDir, commonDir };
+      }
+    }
+  } catch {
+    // Игнорируем ошибку разбора .git
+  }
+  return { gitDir: dotGit, commonDir: dotGit };
+}
+
+function safeMtimeMs(filePath) {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+// Штамп состояния репозитория: HEAD + index + текущая ветка (refs/heads/...) + packed-refs
+export function getGitRepoStamp(gitRoot) {
+  try {
+    const { gitDir, commonDir } = resolveGitDirs(gitRoot);
+    const headPath = path.join(gitDir, 'HEAD');
+    const headMtime = safeMtimeMs(headPath);
+    const idxMtime = safeMtimeMs(path.join(gitDir, 'index'));
+    let refMtime = 0;
+    try {
+      const headText = fs.readFileSync(headPath, 'utf8').trim();
+      const m = headText.match(/^ref:\s*(.+)$/i);
+      if (m) {
+        const refRel = m[1].trim();
+        refMtime = safeMtimeMs(path.join(gitDir, refRel)) || safeMtimeMs(path.join(commonDir, refRel));
+      }
+    } catch {
+      // Игнорируем ошибку чтения HEAD
+    }
+    const packedMtime =
+      safeMtimeMs(path.join(commonDir, 'packed-refs')) || safeMtimeMs(path.join(gitDir, 'packed-refs'));
+    return `${headMtime}:${idxMtime}:${refMtime}:${packedMtime}`;
   } catch {
     return '';
   }
 }
 
 function computeGitDiff(resolvedPath) {
-  const gitRoot = findGitRoot(resolvedPath);
+  const canonPath = canonicalizePath(resolvedPath);
+  const gitRoot = findGitRoot(canonPath);
   if (!gitRoot) return null;
 
-  const key = resolvedPath.toLowerCase();
+  const key = canonPath.toLowerCase();
   let fileStat;
   try {
-    fileStat = fs.statSync(resolvedPath);
+    fileStat = fs.statSync(canonPath);
   } catch {
     return null;
   }
@@ -760,12 +1175,11 @@ function computeGitDiff(resolvedPath) {
 
   let result = null;
   try {
-    const dir = path.dirname(resolvedPath);
-    const base = path.basename(resolvedPath);
+    const rel = path.relative(gitRoot, canonPath).replace(/\\/g, '/');
     const out = execFileSync(
       'git',
-      ['-C', dir, '-c', 'core.quotepath=false', 'diff', '--unified=0', '--no-color', 'HEAD', '--', base],
-      { encoding: 'utf8', timeout: 2000, maxBuffer: 5 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
+      ['-C', gitRoot, '-c', 'core.quotepath=false', 'diff', '--unified=0', '--no-color', 'HEAD', '--', rel],
+      { encoding: 'utf8', timeout: 2500, maxBuffer: 5 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
     );
     if (out && out.trim()) {
       const parsed = parseUnifiedDiffHunks(out);
@@ -781,7 +1195,7 @@ function computeGitDiff(resolvedPath) {
     result = null;
   }
 
-  gitDiffCache.set(key, {
+  setBoundedMap(gitDiffCache, key, {
     mtimeMs: fileStat.mtimeMs,
     size: fileStat.size,
     repoStamp,
@@ -792,13 +1206,14 @@ function computeGitDiff(resolvedPath) {
 
 // Проверяет, является ли файл новым неотслеживаемым (untracked) в Git-репозитории
 function isGitUntracked(resolvedPath) {
-  const gitRoot = findGitRoot(resolvedPath);
+  const canonPath = canonicalizePath(resolvedPath);
+  const gitRoot = findGitRoot(canonPath);
   if (!gitRoot) return false;
 
-  const key = resolvedPath.toLowerCase();
+  const key = canonPath.toLowerCase();
   let fileStat;
   try {
-    fileStat = fs.statSync(resolvedPath);
+    fileStat = fs.statSync(canonPath);
   } catch {
     return false;
   }
@@ -815,11 +1230,10 @@ function isGitUntracked(resolvedPath) {
 
   let untracked = false;
   try {
-    const dir = path.dirname(resolvedPath);
-    const base = path.basename(resolvedPath);
+    const rel = path.relative(gitRoot, canonPath).replace(/\\/g, '/');
     const out = execFileSync(
       'git',
-      ['-C', dir, '-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '--', base],
+      ['-C', gitRoot, '-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '--', rel],
       { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }
     );
     untracked = Boolean(out && out.trim());
@@ -827,7 +1241,7 @@ function isGitUntracked(resolvedPath) {
     untracked = false;
   }
 
-  gitUntrackedCache.set(key, {
+  setBoundedMap(gitUntrackedCache, key, {
     mtimeMs: fileStat.mtimeMs,
     size: fileStat.size,
     repoStamp,
@@ -836,27 +1250,37 @@ function isGitUntracked(resolvedPath) {
   return untracked;
 }
 
+// Проверяет, существует ли файл в коммите HEAD (отличает новый staged-файл от ошибки чтения HEAD)
+function isFileInGitHead(resolvedPath) {
+  const canonPath = canonicalizePath(resolvedPath);
+  const gitRoot = findGitRoot(canonPath);
+  if (!gitRoot) return false;
+  try {
+    const rel = path.relative(gitRoot, canonPath).replace(/\\/g, '/');
+    execFileSync(
+      'git',
+      ['-C', gitRoot, '-c', 'core.quotepath=false', 'cat-file', '-e', `HEAD:${rel}`],
+      { timeout: 1500, stdio: ['ignore', 'ignore', 'ignore'] }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Читает версию файла из Git HEAD (для режима сравнения Было/Стало в Git-репозиториях)
 function readGitHeadContent(resolvedPath) {
+  const canonPath = canonicalizePath(resolvedPath);
+  const gitRoot = findGitRoot(canonPath);
+  if (!gitRoot) return null;
   try {
-    const dir = path.dirname(resolvedPath);
-    const base = path.basename(resolvedPath);
-    const prefix = execFileSync(
-      'git',
-      ['-C', dir, '-c', 'core.quotepath=false', 'rev-parse', '--show-prefix'],
-      {
-        encoding: 'utf8',
-        timeout: 1500,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }
-    ).trim();
-    const gitRel = (prefix ? `${prefix}${base}` : base).replace(/\\/g, '/');
+    const rel = path.relative(gitRoot, canonPath).replace(/\\/g, '/');
     let text = execFileSync(
       'git',
-      ['-C', dir, '-c', 'core.quotepath=false', 'show', `HEAD:${gitRel}`],
+      ['-C', gitRoot, '-c', 'core.quotepath=false', 'show', `HEAD:${rel}`],
       {
         encoding: 'utf8',
-        timeout: 2000,
+        timeout: 2500,
         maxBuffer: 5 * 1024 * 1024,
         stdio: ['ignore', 'pipe', 'ignore'],
       }
@@ -942,12 +1366,14 @@ function computeMyersOps(aMid, bMid, prefix) {
 }
 
 // Строит компактный список выровненных блоков [type, oldStart, oldCount, newStart, newCount] (1-based)
-function computeAlignedHunks(oldText, newText) {
-  const a = String(oldText || '').replace(/\r\n/g, '\n').split('\n');
-  const b = String(newText || '').replace(/\r\n/g, '\n').split('\n');
+export function computeAlignedHunks(oldText, newText) {
+  const normOld = normalizeLineEndings(oldText);
+  const normNew = normalizeLineEndings(newText);
+  const a = normOld.split('\n');
+  const b = normNew.split('\n');
   const hunks = [];
 
-  if (oldText === newText) {
+  if (normOld === normNew) {
     if (a.length > 0) hunks.push(['eq', 1, a.length, 1, b.length]);
     return hunks;
   }
@@ -1028,9 +1454,11 @@ function computeAlignedHunks(oldText, newText) {
 }
 
 // Вычисляет построчный diff на базе общего движка Myers (для файлов вне Git и эталонов)
-function computeSessionDiff(oldText, newText) {
-  if (oldText === newText) return null;
-  const hunks = computeAlignedHunks(oldText, newText);
+export function computeSessionDiff(oldText, newText) {
+  const normOld = normalizeLineEndings(oldText);
+  const normNew = normalizeLineEndings(newText);
+  if (normOld === normNew) return null;
+  const hunks = computeAlignedHunks(normOld, normNew);
   const added = [];
   const modified = [];
   const deletedAfter = [];
@@ -1044,7 +1472,8 @@ function computeSessionDiff(oldText, newText) {
     } else if (type === 'ins') {
       for (let i = 0; i < nCnt; i++) added.push(nStart + i);
     } else if (type === 'del') {
-      deletedAfter.push(Math.max(1, nStart - 1));
+      // 0 означает удаление строк перед 1-й строкой файла
+      deletedAfter.push(Math.max(0, nStart - 1));
     }
   }
 
@@ -1069,11 +1498,12 @@ function getFileDiff(resolvedPath, content, prefs, preferredBaseId = '') {
   const gitNew = !gitDiff && isGitUntracked(resolvedPath);
   const isNewFile = gitNew || (baseInfo.hadBaseDirs && baseInfo.bases.length === 0);
 
-  if (!sessionSnapshots.has(key)) {
-    sessionSnapshots.set(key, content);
+  let prevSession = getSessionSnapshot(key);
+  if (prevSession === undefined) {
+    setSessionSnapshot(key, content);
+    prevSession = content;
   }
-  const prevSession = sessionSnapshots.get(key);
-  const hasSessionDiff = prevSession !== content;
+  const hasSessionDiff = normalizeLineEndings(prevSession) !== normalizeLineEndings(content);
 
   // Собираем список доступных эталонов (цепочка сравнения)
   const availableBases = [];
@@ -1215,6 +1645,9 @@ function getFileDiff(resolvedPath, content, prefs, preferredBaseId = '') {
 function getFileCompare(filePath, baseId = '', prefsInput = null) {
   const prefs = prefsInput || loadPrefs();
   const resolved = path.resolve(filePath);
+  if (!isAllowedTextFile(resolved)) {
+    throw new Error(`Неподдерживаемый тип файла для сравнения: ${path.basename(resolved)}`);
+  }
   const stat = fs.statSync(resolved);
   if (!stat.isFile()) {
     throw new Error(`Указанный путь не является файлом: ${resolved}`);
@@ -1231,16 +1664,25 @@ function getFileCompare(filePath, baseId = '', prefsInput = null) {
   let baseLabel = '';
   let basePath = '';
 
-  if (effectiveBaseId === 'git:HEAD') {
-    baseContent = readGitHeadContent(resolved);
-    if (baseContent === null && computeGitDiff(resolved)) {
-      baseContent = '';
+  const loadGitHeadOrThrow = () => {
+    const headText = readGitHeadContent(resolved);
+    if (headText !== null) return headText;
+    // Если файла действительно нет в HEAD (новый staged-файл), сравниваем с пустой строкой;
+    // если он есть в HEAD, но не прочитался - сообщаем явную ошибку.
+    if (isFileInGitHead(resolved)) {
+      throw new Error('Не удалось прочитать исходную версию файла из Git HEAD');
     }
+    return '';
+  };
+
+  if (effectiveBaseId === 'git:HEAD') {
+    baseContent = loadGitHeadOrThrow();
     baseLabel = 'Git HEAD';
     basePath = 'Git HEAD';
   } else if (effectiveBaseId === 'session') {
-    if (sessionSnapshots.has(key)) {
-      baseContent = sessionSnapshots.get(key);
+    const snap = getSessionSnapshot(key);
+    if (snap !== undefined) {
+      baseContent = snap;
       baseLabel = 'Начало сессии';
       basePath = 'Начало сессии';
     }
@@ -1258,9 +1700,8 @@ function getFileCompare(filePath, baseId = '', prefsInput = null) {
   // Если явный baseId не задан или не сработал - берем приоритетный доступный эталон
   if (baseContent === null) {
     const hasGitDiff = Boolean(computeGitDiff(resolved));
-    const gitText = hasGitDiff ? readGitHeadContent(resolved) : null;
     if (hasGitDiff) {
-      baseContent = gitText !== null ? gitText : '';
+      baseContent = loadGitHeadOrThrow();
       baseLabel = 'Git HEAD';
       basePath = 'Git HEAD';
       effectiveBaseId = 'git:HEAD';
@@ -1270,11 +1711,14 @@ function getFileCompare(filePath, baseId = '', prefsInput = null) {
       baseLabel = b.label;
       basePath = b.path;
       effectiveBaseId = b.id;
-    } else if (sessionSnapshots.has(key)) {
-      baseContent = sessionSnapshots.get(key);
-      baseLabel = 'Начало сессии';
-      basePath = 'Начало сессии';
-      effectiveBaseId = 'session';
+    } else {
+      const snap = getSessionSnapshot(key);
+      if (snap !== undefined) {
+        baseContent = snap;
+        baseLabel = 'Начало сессии';
+        basePath = 'Начало сессии';
+        effectiveBaseId = 'session';
+      }
     }
   }
 
@@ -1294,7 +1738,7 @@ function getFileCompare(filePath, baseId = '', prefsInput = null) {
 }
 
 // Быстро определяет реальный статус файла для бейджа в списке модулей ('changed' | 'new' | 'new_session' | 'none')
-function getFileChangeStatus(
+export function getFileChangeStatus(
   resolvedPath,
   prefs,
   gitDirtyRelSet = null,
@@ -1308,7 +1752,8 @@ function getFileChangeStatus(
     let isGitNew = false;
 
     if (gitDirtyRelSet && gitRootForBatch) {
-      const rel = path.relative(gitRootForBatch, resolvedPath).replace(/\\/g, '/').toLowerCase();
+      const canonFile = canonicalizePath(resolvedPath);
+      const rel = path.relative(gitRootForBatch, canonFile).replace(/\\/g, '/').toLowerCase();
       if (gitDirtyRelSet.has(rel)) return 'changed';
       if (gitUntrackedRelSet && gitUntrackedRelSet.has(rel)) isGitNew = true;
     } else {
@@ -1317,26 +1762,28 @@ function getFileChangeStatus(
     }
 
     if (isGitNew) {
-      if (sessionSnapshots.has(key)) {
+      const snap = getSessionSnapshot(key);
+      if (snap !== undefined) {
         const content = readTextWithoutBom(resolvedPath);
-        if (sessionSnapshots.get(key) !== content) return 'new_session';
+        if (normalizeLineEndings(snap) !== normalizeLineEndings(content)) return 'new_session';
       }
       return 'new';
     }
 
     const baseInfo = resolveBaseFile(resolvedPath, prefs);
-    const content = readTextWithoutBom(resolvedPath);
+    const contentNorm = normalizeLineEndings(readTextWithoutBom(resolvedPath));
 
     if (baseInfo.bases.length > 0) {
       const firstBase = baseInfo.bases[0];
       const baseStat = fs.statSync(firstBase.path);
       if (baseStat.size <= MAX_DIFF_SIZE_BYTES) {
-        const baseContent = readTextWithoutBom(firstBase.path);
-        return baseContent !== content ? 'changed' : 'none';
+        const baseContentNorm = normalizeLineEndings(readTextWithoutBom(firstBase.path));
+        return baseContentNorm !== contentNorm ? 'changed' : 'none';
       }
     }
 
-    if (sessionSnapshots.has(key) && sessionSnapshots.get(key) !== content) {
+    const snap = getSessionSnapshot(key);
+    if (snap !== undefined && normalizeLineEndings(snap) !== contentNorm) {
       return baseInfo.hadBaseDirs ? 'new_session' : 'changed';
     }
     if (baseInfo.hadBaseDirs) return 'new';
@@ -1346,60 +1793,78 @@ function getFileChangeStatus(
   }
 }
 
-function attachChangeStatuses(fileList, prefs, maxCount = 40) {
+// Разбирает NUL-разделенный вывод `git status --porcelain=v1 -z -uall` в наборы dirty и untracked
+export function parseGitPorcelainZ(rawOutput) {
+  const dirtySet = new Set();
+  const untrackedSet = new Set();
+  const parts = String(rawOutput || '').split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const rel = entry.slice(3).replace(/\\/g, '/').toLowerCase();
+    // При переименовании/копировании (R/C) следующий NUL-элемент - старый путь, пропускаем его
+    if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      i++;
+    }
+    if (!rel || xy === '!!') continue;
+    if (xy === '??') {
+      untrackedSet.add(rel);
+    } else {
+      dirtySet.add(rel);
+    }
+  }
+  return { dirtySet, untrackedSet };
+}
+
+function attachChangeStatuses(fileList, prefs, maxCount = 200) {
   if (!Array.isArray(fileList) || fileList.length === 0 || fileList.length > maxCount) return;
 
-  // Группируем файлы по Git-репозиториям, чтобы выполнить пакетные git-запросы вместо N запусков
+  // Группируем файлы по Git-репозиториям для пакетного `git status --porcelain=v1 -z -uall`
   const byGitRoot = new Map();
   for (const item of fileList) {
     if (!item || !item.path || (item.type && item.type !== 'file')) continue;
-    const gr = findGitRoot(item.path);
+    const canonFile = canonicalizePath(item.path);
+    const gr = findGitRoot(canonFile);
     if (gr) {
       const key = gr.toLowerCase();
       if (!byGitRoot.has(key)) byGitRoot.set(key, { root: gr, rels: [] });
-      byGitRoot.get(key).rels.push(path.relative(gr, path.resolve(item.path)).replace(/\\/g, '/'));
+      byGitRoot.get(key).rels.push(path.relative(gr, canonFile).replace(/\\/g, '/'));
     }
   }
   const dirtyByRoot = new Map();
   const untrackedByRoot = new Map();
+  const CHUNK_SIZE = 60;
+
   for (const [key, info] of byGitRoot.entries()) {
     const dirtySet = new Set();
     const untrackedSet = new Set();
-    try {
-      const out = execFileSync(
-        'git',
-        ['-C', info.root, '-c', 'core.quotepath=false', 'diff', '--name-only', 'HEAD', '--', ...info.rels],
-        { encoding: 'utf8', timeout: 2000, maxBuffer: 5 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
-      );
-      for (const ln of String(out || '').split(/\r?\n/)) {
-        const clean = ln.trim().replace(/^"|"$/g, '').replace(/\\/g, '/').toLowerCase();
-        if (clean) dirtySet.add(clean);
+    const uniqueRels = Array.from(new Set(info.rels));
+    for (let offset = 0; offset < uniqueRels.length; offset += CHUNK_SIZE) {
+      const chunk = uniqueRels.slice(offset, offset + CHUNK_SIZE);
+      try {
+        const out = execFileSync(
+          'git',
+          [
+            '-C',
+            info.root,
+            '-c',
+            'core.quotepath=false',
+            'status',
+            '--porcelain=v1',
+            '-z',
+            '-uall',
+            '--',
+            ...chunk,
+          ],
+          { encoding: 'utf8', timeout: 2500, maxBuffer: 5 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
+        );
+        const parsed = parseGitPorcelainZ(out);
+        for (const d of parsed.dirtySet) dirtySet.add(d);
+        for (const u of parsed.untrackedSet) untrackedSet.add(u);
+      } catch {
+        // Игнорируем ошибку пакетного git status
       }
-    } catch {
-      // Игнорируем ошибку пакетного git diff
-    }
-    try {
-      const outUntracked = execFileSync(
-        'git',
-        [
-          '-C',
-          info.root,
-          '-c',
-          'core.quotepath=false',
-          'ls-files',
-          '--others',
-          '--exclude-standard',
-          '--',
-          ...info.rels,
-        ],
-        { encoding: 'utf8', timeout: 2000, maxBuffer: 5 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
-      );
-      for (const ln of String(outUntracked || '').split(/\r?\n/)) {
-        const clean = ln.trim().replace(/^"|"$/g, '').replace(/\\/g, '/').toLowerCase();
-        if (clean) untrackedSet.add(clean);
-      }
-    } catch {
-      // Игнорируем ошибку пакетного git ls-files
     }
     dirtyByRoot.set(key, dirtySet);
     untrackedByRoot.set(key, untrackedSet);
@@ -1418,6 +1883,9 @@ function attachChangeStatuses(fileList, prefs, maxCount = 40) {
 function readBslFile(filePath, prefsInput = null, preferredBaseId = '') {
   const prefs = prefsInput || loadPrefs();
   const resolved = path.resolve(filePath);
+  if (!isAllowedTextFile(resolved)) {
+    throw new Error(`Неподдерживаемый тип файла: ${path.basename(resolved)} (допустимы .bsl, .os, .xml, .md, .txt, .json)`);
+  }
   const stat = fs.statSync(resolved);
   if (!stat.isFile()) {
     throw new Error(`Указанный путь не является файлом: ${resolved}`);
@@ -1426,8 +1894,9 @@ function readBslFile(filePath, prefsInput = null, preferredBaseId = '') {
     throw new Error(`Файл слишком большой (${Math.round(stat.size / 1024)} КБ, лимит 5 МБ)`);
   }
   const content = readTextWithoutBom(resolved);
-  const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
+  const lineCount = content.length === 0 ? 0 : normalizeLineEndings(content).split('\n').length;
   const desc = describe1CModule(resolved);
+  const ext = path.extname(resolved).toLowerCase();
   const diff = stat.size <= MAX_DIFF_SIZE_BYTES
     ? getFileDiff(resolved, content, prefs, preferredBaseId)
     : { source: 'none', added: [], modified: [], deletedAfter: [], availableBases: [], activeBaseId: '', hasBase: false };
@@ -1438,7 +1907,8 @@ function readBslFile(filePath, prefsInput = null, preferredBaseId = '') {
     objectTitle: desc.objectTitle,
     moduleTitle: desc.moduleTitle,
     dirPath: path.dirname(resolved),
-    ext: path.extname(resolved).toLowerCase(),
+    ext,
+    is1CCode: is1CCodeFile(resolved),
     sizeBytes: stat.size,
     lineCount,
     mtime: stat.mtime.toISOString(),
@@ -1453,10 +1923,9 @@ function listDirectory(dirPath, bslOnly = true, maxEntries = 200, query = '') {
   const q = (query || '').trim().toLowerCase();
   const dirs = [];
   const files = [];
-  const allowedExts = new Set(['.bsl', '.os', '.xml', '.md', '.txt']);
 
   for (const ent of entries) {
-    if (ent.name.startsWith('.') && ent.name !== '.claude') continue;
+    if (ent.name.startsWith('.') && !VISIBLE_DOT_DIRS.has(ent.name)) continue;
     if (q && !ent.name.toLowerCase().includes(q)) continue;
     if (ent.isDirectory()) {
       if (SKIP_DIRS.has(ent.name)) continue;
@@ -1467,8 +1936,8 @@ function listDirectory(dirPath, bslOnly = true, maxEntries = 200, query = '') {
       });
     } else if (ent.isFile()) {
       const ext = path.extname(ent.name).toLowerCase();
-      if (bslOnly && ext !== '.bsl' && ext !== '.os') continue;
-      if (!bslOnly && !allowedExts.has(ext)) continue;
+      if (bslOnly && !CODE_1C_EXTS.has(ext)) continue;
+      if (!bslOnly && !ALLOWED_TEXT_EXTS.has(ext)) continue;
       let size = 0;
       try {
         size = fs.statSync(path.join(resolved, ent.name)).size;
@@ -1849,6 +2318,42 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: 'get_preferences',
+      description: 'Возвращает актуальные настройки BSL Viewer с диска (внутренний инструмент UI)',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    {
+      name: 'clear_diff_bases',
+      description: 'Очищает сохраненные привязки эталонов diff-bases.json (внутренний инструмент UI)',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    {
+      name: 'stat_path',
+      description: 'Проверяет существование, тип и mtime пути на диске (внутренний инструмент UI)',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetPath: { type: 'string' },
+        },
+        required: ['targetPath'],
+      },
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    {
       name: 'save_preferences',
       description: 'Сохраняет настройки темы и просмотра BSL Viewer (внутренний инструмент UI)',
       inputSchema: {
@@ -1866,6 +2371,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           wordWrap: { type: 'boolean' },
           bslOnly: { type: 'boolean' },
           sidebarWidth: { type: 'number' },
+          rootDir: { type: 'string' },
           lastDir: { type: 'string' },
           lastFile: { type: 'string' },
         },
@@ -2006,16 +2512,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         quickTruncated = quickFound.truncated;
       }
 
-      // Вычисляем реальный статус изменений для файлов из чата и небольших папок задач (<= 40 файлов)
-      attachChangeStatuses(highlightedFiles, prefs, 40);
+      // Вычисляем реальный статус изменений для файлов из чата и папок задач (до 200 файлов)
+      attachChangeStatuses(highlightedFiles, prefs, 200);
       if (chatFilterActive) {
         const stMap = new Map(highlightedFiles.map((h) => [h.path.toLowerCase(), h.changeStatus || 'none']));
         for (const q of quickFiles) {
           q.changeStatus = stMap.get(q.path.toLowerCase()) || 'none';
         }
       } else {
-        attachChangeStatuses(quickFiles, prefs, 40);
-        attachChangeStatuses(dirListing.entries, prefs, 40);
+        attachChangeStatuses(quickFiles, prefs, 200);
+        attachChangeStatuses(dirListing.entries, prefs, 200);
       }
 
       let fileData = null;
@@ -2135,9 +2641,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         quickFiles = quickFound.files;
         quickTotal = quickFound.totalFound;
         quickTruncated = quickFound.truncated;
-        attachChangeStatuses(quickFiles, prefs, 40);
+        attachChangeStatuses(quickFiles, prefs, 200);
       }
-      attachChangeStatuses(listing.entries, prefs, 40);
+      attachChangeStatuses(listing.entries, prefs, 200);
       const rootDir = resolveRootDir(prefs, listing.dirPath);
       const folders = getFolderHierarchy(rootDir);
       const selectedFolder = matchSelectedFolder(listing.dirPath, folders);
@@ -2168,7 +2674,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     if (name === 'get_file_statuses') {
       const prefs = loadPrefs();
-      const rawPaths = Array.isArray(args.paths) ? args.paths.slice(0, 40) : [];
+      const rawPaths = Array.isArray(args.paths) ? args.paths.slice(0, 200) : [];
       const items = [];
       for (const p of rawPaths) {
         if (typeof p !== 'string' || !p.trim()) continue;
@@ -2177,7 +2683,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           items.push({ path: resolved, type: 'file' });
         }
       }
-      attachChangeStatuses(items, prefs, 40);
+      attachChangeStatuses(items, prefs, 200);
       const statuses = {};
       for (const it of items) {
         statuses[it.path.toLowerCase()] = it.changeStatus || 'none';
@@ -2185,6 +2691,50 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return {
         content: [{ type: 'text', text: `Обновлены статусы для ${items.length} файлов` }],
         structuredContent: { statuses },
+      };
+    }
+
+    if (name === 'get_preferences') {
+      const prefs = loadPrefs();
+      return {
+        content: [{ type: 'text', text: 'Актуальные настройки загружены' }],
+        structuredContent: { prefs },
+      };
+    }
+
+    if (name === 'clear_diff_bases') {
+      clearDiffBases();
+      return {
+        content: [{ type: 'text', text: 'Сохраненные привязки эталонов очищены' }],
+        structuredContent: { cleared: true },
+      };
+    }
+
+    if (name === 'stat_path') {
+      const raw = typeof args.targetPath === 'string' ? args.targetPath.trim() : '';
+      if (!raw) {
+        return {
+          content: [{ type: 'text', text: 'Пустой путь' }],
+          structuredContent: { exists: false, type: 'none' },
+        };
+      }
+      const resolved = path.resolve(raw);
+      if (!fs.existsSync(resolved)) {
+        return {
+          content: [{ type: 'text', text: `Путь не найден: ${resolved}` }],
+          structuredContent: { exists: false, type: 'none', path: resolved },
+        };
+      }
+      const st = fs.statSync(resolved);
+      return {
+        content: [{ type: 'text', text: st.isDirectory() ? `Каталог: ${resolved}` : `Файл: ${resolved}` }],
+        structuredContent: {
+          exists: true,
+          type: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other',
+          path: resolved,
+          sizeBytes: st.size,
+          mtime: st.mtime.toISOString(),
+        },
       };
     }
 
@@ -2205,5 +2755,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
+// Экспорт вспомогательной функции для тестов
+export function registerFileBasePathForTest(filePath, basePath) {
+  if (!basePath) {
+    fileBasePathMap.delete(path.resolve(filePath).toLowerCase());
+  } else {
+    fileBasePathMap.set(path.resolve(filePath).toLowerCase(), path.resolve(basePath));
+  }
+}
+
+const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+if (isMainModule) {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}

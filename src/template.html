@@ -23,6 +23,7 @@
           <label class="settings-row">
             <span>Цветовая тема</span>
             <select class="select-ctrl" id="themeSelect">
+              <option value="auto">Авто (как в Antigravity)</option>
               <option value="configurator">Конфигуратор 1С</option>
               <option value="dark">Темная 1С</option>
             </select>
@@ -71,7 +72,12 @@
             <input type="checkbox" id="chkFoldComments" checked />
             <span>Сворачивать комментарии при открытии</span>
           </label>
+          <label class="settings-check">
+            <input type="checkbox" id="chkBslOnly" checked />
+            <span>Во вкладке Папка только .bsl / .os</span>
+          </label>
           <div class="settings-footer">
+            <button class="btn" id="btnClearDiffBases" type="button" title="Очистить сохраненные привязки эталонов (diff-bases.json)">Сбросить эталоны</button>
             <button class="btn" id="btnResetSettings" type="button">По умолчанию</button>
           </div>
         </div>

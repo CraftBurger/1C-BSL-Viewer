@@ -6,6 +6,7 @@
   --ui-border: var(--color-border-primary, #d0d7de);
   --ui-accent: #d51317;
   --ui-accent-soft: rgba(213, 19, 23, 0.1);
+  --ui-font: var(--font-sans, 'Segoe UI', system-ui, sans-serif);
   --ui-mono: 'Cascadia Mono', Consolas, 'Segoe UI', monospace;
   --code-font: 'Courier New', Courier, monospace;
   --code-size: 13px;
@@ -22,6 +23,7 @@
   --ui-border: #d0d7de;
 
   --ed-bg: #ffffff;
+  --ed-text: #1f2328;
   --ed-gutter-bg: #f5f5f5;
   --ed-gutter-text: #808080;
   --ed-gutter-border: #e2e2e2;
@@ -61,6 +63,7 @@
   --ui-border: #363b46;
 
   --ed-bg: #1b1d22;
+  --ed-text: #e6edf3;
   --ed-gutter-bg: #16181d;
   --ed-gutter-text: #636b78;
   --ed-gutter-border: #2c313a;
@@ -253,7 +256,8 @@ body {
 
 .settings-footer {
   display: flex;
-  justify-content: flex-end;
+  justify-content: space-between;
+  gap: 6px;
   padding-top: 6px;
   border-top: 1px solid var(--ui-border);
 }
@@ -1200,6 +1204,11 @@ body.resizing {
 .code-table:not(.diff-hidden) .code-row.diff-del .line-num,
 .code-table:not(.diff-hidden) .code-row.diff-del .line-fold {
   border-bottom: 2px solid #ef4444;
+}
+
+.code-table:not(.diff-hidden) .code-row.diff-del-top .line-num,
+.code-table:not(.diff-hidden) .code-row.diff-del-top .line-fold {
+  border-top: 2px solid #ef4444;
 }
 
 .code-table:not(.diff-hidden) .code-row.search-match {
