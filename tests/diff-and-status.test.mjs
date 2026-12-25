@@ -7,15 +7,14 @@ import {
   normalizeLineEndings,
   computeAlignedHunks,
   computeSessionDiff,
-  getFileChangeStatus,
-  parseGitPorcelainZ,
-  sanitizePrefs,
-  isAllowedTextFile,
-  registerFileBasePathForTest,
-} from '../server.mjs';
+} from '../src/server/myers-diff.mjs';
+import { createPrefsStore, sanitizePrefs } from '../src/server/prefs-store.mjs';
+import { createFileService } from '../src/server/file-service.mjs';
+import { parseGitPorcelainZ } from '../src/server/git-service.mjs';
+import { isAllowedTextFile } from '../src/server/workspace-1c.mjs';
 
 describe('diff, нормализация переводов строк, валидация и статусы', () => {
-  it('нормализует CRLF и CR в LF без ложного diff и статуса changed', () => {
+  it('нормализует CRLF и CR в LF без ложного diff и статуса changed', async () => {
     const lfText = 'Процедура Тест()\n\tВозврат;\nКонецПроцедуры\n';
     const crlfText = 'Процедура Тест()\r\n\tВозврат;\r\nКонецПроцедуры\r\n';
     const crText = 'Процедура Тест()\r\tВозврат;\rКонецПроцедуры\r';
@@ -30,14 +29,15 @@ describe('diff, нормализация переводов строк, вали
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bsl-crlf-'));
     try {
+      const store = createPrefsStore(path.join(tmpDir, '.data'));
+      const fileService = createFileService({ store });
       const baseFile = path.join(tmpDir, 'base.bsl');
       const curFile = path.join(tmpDir, 'cur.bsl');
       fs.writeFileSync(baseFile, lfText, 'utf8');
       fs.writeFileSync(curFile, crlfText, 'utf8');
-      registerFileBasePathForTest(curFile, baseFile);
-      const status = getFileChangeStatus(curFile, { diffBaseDir: 'auto' });
+      store.setFileBasePath(curFile, baseFile);
+      const status = await fileService.getFileChangeStatus(curFile, { diffBaseDir: 'auto' });
       assert.equal(status, 'none');
-      registerFileBasePathForTest(curFile, '');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
