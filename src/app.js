@@ -62,7 +62,7 @@ import {
   state,
 } from './state.js';
 
-const app = new App({ name: '1C BSL Viewer', version: '1.2.2' }, {});
+const app = new App({ name: '1C BSL Viewer', version: '1.3.0' }, {});
 
 async function persistPrefs(patch) {
   state.prefs = { ...state.prefs, ...patch };

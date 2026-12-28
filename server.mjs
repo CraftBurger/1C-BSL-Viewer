@@ -56,7 +56,7 @@ export function createBslViewerServer(configInput = null) {
   const store = createPrefsStore(config.dataDir);
   const files = createFileService({ store, configuredRoot: config.root });
 
-  const mcp = new McpServer({ name: 'bsl-viewer', version: '1.2.2' });
+  const mcp = new McpServer({ name: 'bsl-viewer', version: '1.3.0' });
 
   mcp.registerResource(
     '1C BSL Viewer',
