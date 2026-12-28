@@ -32,7 +32,11 @@ describe('server.mjs: McpServer сохраняет _meta и асинхронно
       const openTool = toolsRes.tools.find((t) => t.name === 'open_bsl_viewer');
       assert.ok(openTool);
       assert.equal(openTool._meta?.ui?.resourceUri, APP_URI);
-      assert.equal(openTool._meta?.['com.google.antigravity/ui']?.entrypoints?.length, 2);
+      const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
+      assert.equal(entrypoints.length, 2);
+      const auxEntry = entrypoints.find((e) => e.type === 'aux_pane');
+      assert.ok(auxEntry);
+      assert.equal(auxEntry.hideFloatingComposer, true);
 
       const readTool = toolsRes.tools.find((t) => t.name === 'read_bsl_file');
       assert.deepEqual(readTool?._meta?.ui?.visibility, ['app']);

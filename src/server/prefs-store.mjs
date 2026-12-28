@@ -51,7 +51,7 @@ export function sanitizePrefs(raw, base = DEFAULT_PREFS) {
     }
   }
   if (src.sidebarWidth !== undefined && Number.isFinite(Number(src.sidebarWidth))) {
-    next.sidebarWidth = Math.max(180, Math.min(720, Math.round(Number(src.sidebarWidth))));
+    next.sidebarWidth = Math.max(160, Math.min(720, Math.round(Number(src.sidebarWidth))));
   }
   if (typeof src.compareLayout === 'string' && ALLOWED_COMPARE_LAYOUTS.has(src.compareLayout)) {
     next.compareLayout = src.compareLayout;

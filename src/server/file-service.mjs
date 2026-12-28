@@ -449,20 +449,32 @@ export function createFileService({ store, configuredRoot = '' }) {
       }
 
       const baseInfo = await resolveBaseFile(resolvedPath, prefs);
-      const contentNorm = normalizeLineEndings(await readTextWithoutBom(resolvedPath));
+      const snap = store.getSessionSnapshot(key);
+      let contentNorm = null;
+      const getContentNorm = async () => {
+        if (contentNorm === null) {
+          contentNorm = normalizeLineEndings(await readTextWithoutBom(resolvedPath));
+        }
+        return contentNorm;
+      };
 
       if (baseInfo.bases.length > 0) {
         const firstBase = baseInfo.bases[0];
         const baseStat = await fsp.stat(firstBase.path);
         if (baseStat.size <= MAX_DIFF_SIZE_BYTES) {
-          const baseContentNorm = normalizeLineEndings(await readTextWithoutBom(firstBase.path));
-          return baseContentNorm !== contentNorm ? 'changed' : 'none';
+          const [curNorm, baseContentNorm] = await Promise.all([
+            getContentNorm(),
+            readTextWithoutBom(firstBase.path).then(normalizeLineEndings),
+          ]);
+          return baseContentNorm !== curNorm ? 'changed' : 'none';
         }
       }
 
-      const snap = store.getSessionSnapshot(key);
-      if (snap !== undefined && normalizeLineEndings(snap) !== contentNorm) {
-        return baseInfo.hadBaseDirs ? 'new_session' : 'changed';
+      if (snap !== undefined) {
+        const curNorm = await getContentNorm();
+        if (normalizeLineEndings(snap) !== curNorm) {
+          return baseInfo.hadBaseDirs ? 'new_session' : 'changed';
+        }
       }
       if (baseInfo.hadBaseDirs) return 'new';
       return 'none';

@@ -305,15 +305,17 @@ export function renderCompareView(anchorLineInput = 0) {
 
     const showDownMethod = topMethod && topBtnCnt > 0 && topBtnCnt < rem;
     const showUpMethod = botMethod && botBtnCnt > 0 && botBtnCnt < rem;
+    const sameMethodInside = Boolean(topMethod && botMethod && topMethod === botMethod);
 
     for (const exp of expanders) {
+      exp.dataset.cmpLine = String(botLine);
       exp.innerHTML = '';
       if (showDownMethod) {
         const b = document.createElement('button');
         b.type = 'button';
-        b.className = 'cmp-exp-btn';
+        b.className = 'cmp-exp-btn cmp-exp-method';
         b.textContent = `↓ До конца ${topMethod.name} (+${topBtnCnt})`;
-        b.title = `Раскрыть до конца метода ${topMethod.name} (стр. ${topMethod.endLine})`;
+        b.title = `Показать строки ${topLine}..${topMethod.endLine} до конца метода ${topMethod.name}`;
         b.addEventListener('click', (e) => {
           e.stopPropagation();
           revealRange(groupId, g.curStartIdx, g.curStartIdx + topBtnCnt - 1, 'top');
@@ -324,8 +326,10 @@ export function renderCompareView(anchorLineInput = 0) {
       const bAll = document.createElement('button');
       bAll.type = 'button';
       bAll.className = 'cmp-exp-btn cmp-exp-all';
-      bAll.textContent = `... Показать все ${rem} стр. (стр. ${topLine}..${botLine})`;
-      bAll.title = 'Показать весь скрытый фрагмент целиком';
+      bAll.textContent = sameMethodInside
+        ? `... Показать ${rem} стр. внутри ${topMethod.name} (${topLine}..${botLine})`
+        : `... Показать все ${rem} стр. (${topLine}..${botLine})`;
+      bAll.title = `Раскрыть все ${rem} неизмененных строк`;
       bAll.addEventListener('click', (e) => {
         e.stopPropagation();
         revealRange(groupId, g.curStartIdx, g.curEndIdx, 'all');
@@ -335,9 +339,9 @@ export function renderCompareView(anchorLineInput = 0) {
       if (showUpMethod) {
         const b = document.createElement('button');
         b.type = 'button';
-        b.className = 'cmp-exp-btn';
+        b.className = 'cmp-exp-btn cmp-exp-method';
         b.textContent = `↑ До начала ${botMethod.name} (+${botBtnCnt})`;
-        b.title = `Раскрыть до начала метода ${botMethod.name} (стр. ${botMethod.line})`;
+        b.title = `Показать строки ${botMethod.line}..${botLine} до начала метода ${botMethod.name}`;
         b.addEventListener('click', (e) => {
           e.stopPropagation();
           revealRange(groupId, g.curEndIdx - botBtnCnt + 1, g.curEndIdx, 'bot');
@@ -509,6 +513,7 @@ export function renderCompareView(anchorLineInput = 0) {
     const makeInlineEqRow = (oLn, nLn, ctxGroup = 0, ctxIdx = -1) => {
       const row = document.createElement('div');
       row.className = 'cmp-row cmp-row-inline';
+      row.dataset.origLine = String(oLn);
       row.dataset.cmpLine = String(nLn);
       if (ctxGroup) {
         row.dataset.ctxGroup = String(ctxGroup);
@@ -550,6 +555,7 @@ export function renderCompareView(anchorLineInput = 0) {
         for (let k = 0; k < oCnt; k++) {
           const row = document.createElement('div');
           row.className = 'cmp-row cmp-row-inline cmp-del';
+          row.dataset.origLine = String(oStart + k);
           row.dataset.cmpLine = String(nStart);
           row.appendChild(mkCell('cmp-num', String(oStart + k)));
           row.appendChild(mkCell('cmp-num', ''));
@@ -591,9 +597,19 @@ export function renderCompareView(anchorLineInput = 0) {
     headR.textContent = 'Стало: текущая версия';
     innerRight.appendChild(headR);
 
-    const makePaneRow = (numText, codeHtml, rowExtraCls, cellCls, ctxGroup = 0, cmpLine = 0, ctxIdx = -1) => {
+    const makePaneRow = (
+      numText,
+      codeHtml,
+      rowExtraCls,
+      cellCls,
+      ctxGroup = 0,
+      cmpLine = 0,
+      ctxIdx = -1,
+      origLine = 0
+    ) => {
       const row = document.createElement('div');
       row.className = 'cmp-row cmp-row-pane' + rowExtraCls;
+      if (origLine) row.dataset.origLine = String(origLine);
       if (cmpLine) row.dataset.cmpLine = String(cmpLine);
       if (ctxGroup) {
         row.dataset.ctxGroup = String(ctxGroup);
@@ -612,8 +628,8 @@ export function renderCompareView(anchorLineInput = 0) {
         const keepBot = !hasChanges || hIdx === hunks.length - 1 ? 0 : CTX_LINES;
         const midCnt = hasChanges ? nCnt - keepTop - keepBot : 0;
         const pushEqPair = (k, grp = 0, ctxIdx = -1) => {
-          innerLeft.appendChild(makePaneRow(String(oStart + k), oldHtml[oStart + k - 1], '', '', grp, 0, ctxIdx));
-          innerRight.appendChild(makePaneRow(String(nStart + k), newHtml[nStart + k - 1], '', '', grp, nStart + k, ctxIdx));
+          innerLeft.appendChild(makePaneRow(String(oStart + k), oldHtml[oStart + k - 1], '', '', grp, 0, ctxIdx, oStart + k));
+          innerRight.appendChild(makePaneRow(String(nStart + k), newHtml[nStart + k - 1], '', '', grp, nStart + k, ctxIdx, 0));
         };
         if (midCnt >= MIN_COLLAPSE) {
           for (let k = 0; k < keepTop; k++) pushEqPair(k, 0);
@@ -632,9 +648,9 @@ export function renderCompareView(anchorLineInput = 0) {
         for (let k = 0; k < rowsCount; k++) {
           let lRow;
           if (k < oCnt) {
-            lRow = makePaneRow(String(oStart + k), oldHtml[oStart + k - 1], '', ' cmp-del');
+            lRow = makePaneRow(String(oStart + k), oldHtml[oStart + k - 1], '', ' cmp-del', 0, 0, -1, oStart + k);
           } else {
-            lRow = makePaneRow('', ' ', '', ' cmp-empty');
+            lRow = makePaneRow('', ' ', '', ' cmp-empty', 0, 0, -1, 0);
           }
           innerLeft.appendChild(lRow);
           if (!firstLeftRow) firstLeftRow = lRow;
@@ -714,16 +730,21 @@ export function renderCompareView(anchorLineInput = 0) {
     const makeSideEqRow = (oLn, nLn, ctxGroup = 0, ctxIdx = -1) => {
       const row = document.createElement('div');
       row.className = 'cmp-row cmp-row-side';
+      row.dataset.origLine = String(oLn);
       row.dataset.cmpLine = String(nLn);
       if (ctxGroup) {
         row.dataset.ctxGroup = String(ctxGroup);
         row.dataset.ctxIdx = String(ctxIdx);
         if (state.compareOnlyChanges) row.classList.add('cmp-hidden');
       }
+      const leftCode = mkCell('cmp-code', oldHtml[oLn - 1], true);
+      leftCode.dataset.cmpSide = 'left';
+      const rightCode = mkCell('cmp-code', newHtml[nLn - 1], true);
+      rightCode.dataset.cmpSide = 'right';
       row.appendChild(mkCell('cmp-num', String(oLn)));
-      row.appendChild(mkCell('cmp-code', oldHtml[oLn - 1], true));
+      row.appendChild(leftCode);
       row.appendChild(mkCell('cmp-num cmp-sep', String(nLn)));
-      row.appendChild(mkCell('cmp-code', newHtml[nLn - 1], true));
+      row.appendChild(rightCode);
       return row;
     };
 
@@ -756,20 +777,29 @@ export function renderCompareView(anchorLineInput = 0) {
         for (let k = 0; k < rowsCount; k++) {
           const row = document.createElement('div');
           row.className = 'cmp-row cmp-row-side';
+          if (k < oCnt) row.dataset.origLine = String(oStart + k);
           row.dataset.cmpLine = String(k < nCnt ? nStart + k : nStart);
           if (k < oCnt) {
             row.appendChild(mkCell('cmp-num cmp-del', String(oStart + k)));
-            row.appendChild(mkCell('cmp-code cmp-del', oldHtml[oStart + k - 1], true));
+            const lCell = mkCell('cmp-code cmp-del', oldHtml[oStart + k - 1], true);
+            lCell.dataset.cmpSide = 'left';
+            row.appendChild(lCell);
           } else {
             row.appendChild(mkCell('cmp-num cmp-empty', ''));
-            row.appendChild(mkCell('cmp-code cmp-empty', ''));
+            const lCell = mkCell('cmp-code cmp-empty', '');
+            lCell.dataset.cmpSide = 'left';
+            row.appendChild(lCell);
           }
           if (k < nCnt) {
             row.appendChild(mkCell('cmp-num cmp-sep cmp-ins', String(nStart + k)));
-            row.appendChild(mkCell('cmp-code cmp-ins', newHtml[nStart + k - 1], true));
+            const rCell = mkCell('cmp-code cmp-ins', newHtml[nStart + k - 1], true);
+            rCell.dataset.cmpSide = 'right';
+            row.appendChild(rCell);
           } else {
             row.appendChild(mkCell('cmp-num cmp-sep cmp-empty', ''));
-            row.appendChild(mkCell('cmp-code cmp-empty', ''));
+            const rCell = mkCell('cmp-code cmp-empty', '');
+            rCell.dataset.cmpSide = 'right';
+            row.appendChild(rCell);
           }
           if (!firstRow) firstRow = row;
           frag.appendChild(row);

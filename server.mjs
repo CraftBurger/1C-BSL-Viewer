@@ -115,7 +115,7 @@ export function createBslViewerServer(configInput = null) {
         },
         'com.google.antigravity/ui': {
           entrypoints: [
-            { type: 'aux_pane', title: '1C BSL Viewer' },
+            { type: 'aux_pane', title: '1C BSL Viewer', hideFloatingComposer: true },
             { type: 'global', title: '1C BSL Viewer' },
           ],
         },

@@ -236,9 +236,34 @@ async function syncLivePrefsFromServer() {
   try {
     const res = await app.callServerTool({ name: 'get_preferences', arguments: {} });
     if (!res.isError && res.structuredContent?.prefs) {
+      const prev = { ...state.prefs };
       state.prefs = { ...state.prefs, ...res.structuredContent.prefs };
       state.prefsSyncedFromServer = true;
       applyPrefsToDom();
+
+      const diffBaseChanged = prev.diffBaseDir !== state.prefs.diffBaseDir;
+      const highlightChanged = prev.highlightQueries !== state.prefs.highlightQueries;
+      const wrapChangedInSide = prev.wordWrap !== state.prefs.wordWrap && state.compareMode === 'side';
+
+      if (diffBaseChanged || state.folders.length > 0) {
+        renderFolderSelect();
+      }
+      if (state.file) {
+        if (diffBaseChanged) {
+          const anchorLine = getCurrentViewLine();
+          await openFile(state.file.filePath, anchorLine, '', state.compareMode);
+        } else if (highlightChanged || wrapChangedInSide) {
+          if (state.compareMode !== 'off') {
+            renderCompareView(getCurrentViewLine());
+          } else {
+            const savedScrollTop = el.codeScroll ? el.codeScroll.scrollTop : 0;
+            const savedLine = state.activeLine;
+            renderCode();
+            if (savedLine) state.activeLine = savedLine;
+            if (el.codeScroll) el.codeScroll.scrollTop = savedScrollTop;
+          }
+        }
+      }
     }
   } catch {
     // Игнорируем ошибку фоновой синхронизации настроек
@@ -569,10 +594,26 @@ el.btnSendCtx.addEventListener('click', async () => {
   } else if (fallbackLine) {
     lineLabel = `${fallbackLine}`;
   }
-  const label = lineLabel ? `${state.file.fileName}:${lineLabel}` : state.file.fileName;
-  const langTag = isFile1CCode(state.file) ? 'bsl' : '';
+  const isOrigSource = Boolean(selInfo && selInfo.source === 'orig');
+  const isDiffSource = Boolean(selInfo && selInfo.isDiff);
+  const labelSuffix = isOrigSource ? ' (Было)' : isDiffSource ? ' (diff)' : '';
+  const label = `${lineLabel ? `${state.file.fileName}:${lineLabel}` : state.file.fileName}${labelSuffix}`;
+  const langTag = isDiffSource ? 'diff' : isFile1CCode(state.file) ? 'bsl' : '';
+
+  let metaNote = '';
+  if (isOrigSource) {
+    const baseName = state.compareData?.baseLabel || 'исходная версия';
+    metaNote = lineLabel
+      ? ` (версия "Было" - ${baseName}, строки ${lineLabel})`
+      : ` (версия "Было" - ${baseName})`;
+  } else if (isDiffSource) {
+    metaNote = lineLabel ? ` (сравнение Было/Стало, строки ${lineLabel})` : ' (сравнение Было/Стало)';
+  } else if (lineLabel) {
+    metaNote = ` (строки ${lineLabel})`;
+  }
+
   const text = selInfo
-    ? `Файл ${state.file.filePath}${lineLabel ? ` (строки ${lineLabel})` : ''}:\n\`\`\`${langTag}\n${selInfo.text}\n\`\`\``
+    ? `Файл ${state.file.filePath}${metaNote}:\n\`\`\`${langTag}\n${selInfo.text}\n\`\`\``
     : `Файл ${state.file.filePath}${lineLabel ? `, строка ${lineLabel}` : ''}`;
   try {
     await app.updateModelContext({
@@ -962,6 +1003,7 @@ async function init() {
     }
     state.surfaceMode = caps?.updateModelContext || caps?.message ? 'panel' : 'global';
     renderModeBadge();
+    syncLivePrefsFromServer();
   } catch (err) {
     setStatus(`Ошибка подключения MCP App: ${err.message}`);
   }

@@ -35,7 +35,8 @@ export function renderFolderSelect() {
     for (const f of items) {
       const opt = document.createElement('option');
       opt.value = f.path;
-      opt.textContent = f.level > 0 ? `  -- ${f.label}` : f.label;
+      opt.textContent = f.level > 0 ? `\u00A0\u00A0|- ${f.label}` : f.label;
+      opt.title = f.path;
       if (f.path.toLowerCase() === selected) opt.selected = true;
       og.appendChild(opt);
     }
@@ -64,7 +65,8 @@ export function renderFolderSelect() {
         if (f.group === 'config' && f.level > 0) continue;
         const opt = document.createElement('option');
         opt.value = f.path;
-        opt.textContent = f.level > 0 ? `  -- ${f.label}` : f.label;
+        opt.textContent = f.level > 0 ? `\u00A0\u00A0|- ${f.label}` : f.label;
+        opt.title = f.path;
         if (curVal.toLowerCase() === f.path.toLowerCase()) opt.selected = true;
         og.appendChild(opt);
       }
@@ -102,13 +104,13 @@ export function renderStatusBadgeHtml(filePath) {
         : 'Новый модуль (отсутствует в базовом каталоге / Git HEAD)';
     return {
       cls: ' is-new',
-      html: `<span class="item-badge item-badge-new" title="${title}">нов.</span>`,
+      html: `<span class="new-badge" title="${title}">нов.</span>`,
     };
   }
   if (st === 'changed') {
     return {
-      cls: ' is-highlighted',
-      html: '<span class="item-badge item-badge-hl" title="Есть отличия от эталона / Git HEAD">изм.</span>',
+      cls: ' is-changed',
+      html: '<span class="changed-badge" title="Есть отличия от эталона / Git HEAD">изм.</span>',
     };
   }
   return { cls: '', html: '' };
@@ -140,12 +142,11 @@ export function renderSideList() {
       const mainTitle = f.moduleTitle || f.name;
       const subTitle = f.objectTitle || f.relPath;
       div.innerHTML =
-        `<span class="item-icon icon-bsl">1С</span>` +
-        `<span class="item-text">` +
-        `<span class="item-main">${escapeText(mainTitle)}</span>` +
-        `<span class="item-sub">${escapeText(subTitle)}</span>` +
-        `</span>` +
-        badge.html;
+        `<span class="item-icon icon-bsl">1С</span><span>${escapeText(mainTitle)}${
+          subTitle && subTitle !== mainTitle
+            ? `<span class="item-sub">${escapeText(subTitle)}</span>`
+            : ''
+        }</span>` + badge.html;
       div.addEventListener('click', () => actions.openFile(f.path, hl?.line || null));
       el.sideList.appendChild(div);
     }

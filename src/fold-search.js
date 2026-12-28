@@ -585,6 +585,69 @@ export function getSelectedCodeInfo() {
   return { text, line };
 }
 
+// Убирает пустые переводы строк по краям и хвостовые пробелы, сохраняя ведущие отступы первой строки
+export function trimSelectedCodeBlock(text) {
+  const norm = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  return norm
+    .replace(/^(?:[ \t]*\n)+/, '')
+    .replace(/(?:\n[ \t]*)+$/, '')
+    .trimEnd();
+}
+
+// Форматирует массив выбранных строк из режима Сравнить -> Встроенно (inline):
+// если есть и удаленные, и добавленные/обычные строки - выдает diff с префиксами "- " / "+ " / "  ";
+// если только удаленные - чистый исходник "Было"; иначе - чистый новый код.
+export function formatInlineSelectedRows(rowsInfo) {
+  const hasDel = rowsInfo.some((r) => r.kind === 'del');
+  const hasIns = rowsInfo.some((r) => r.kind === 'ins');
+  const hasEq = rowsInfo.some((r) => r.kind === 'eq');
+
+  if (hasDel && (hasIns || hasEq)) {
+    const lines = rowsInfo.map((r) => {
+      const prefix = r.kind === 'del' ? '- ' : r.kind === 'ins' ? '+ ' : '  ';
+      return prefix + r.text;
+    });
+    return {
+      text: trimSelectedCodeBlock(lines.join('\n')),
+      source: 'diff',
+      isDiff: true,
+    };
+  }
+  if (hasDel) {
+    return {
+      text: trimSelectedCodeBlock(rowsInfo.map((r) => r.text).join('\n')),
+      source: 'orig',
+      isDiff: false,
+    };
+  }
+  const cleanRows = rowsInfo.filter((r) => r.kind !== 'del');
+  return {
+    text: trimSelectedCodeBlock(cleanRows.map((r) => r.text).join('\n')),
+    source: 'current',
+    isDiff: false,
+  };
+}
+
+function getCleanCellText(cellEl) {
+  if (!cellEl) return '';
+  const clone = cellEl.cloneNode(true);
+  for (const junk of clone.querySelectorAll('.fold-ellipsis, .fold-diff-badge, .fold-btn')) {
+    junk.remove();
+  }
+  return (clone.textContent || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+function extractNodeCodeText(rootEl) {
+  const wrapper = document.createElement('div');
+  wrapper.appendChild(rootEl);
+  for (const junk of wrapper.querySelectorAll(
+    '.fold-ellipsis, .fold-diff-badge, .fold-btn, .line-num, .line-fold, .cmp-num, .cmp-sign, .cmp-head, .cmp-ctx-expander'
+  )) {
+    junk.remove();
+  }
+  return wrapper;
+}
+
 export function extractCleanCodeSelection() {
   const sel = window.getSelection ? window.getSelection() : null;
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
@@ -593,44 +656,187 @@ export function extractCleanCodeSelection() {
   const inCompare = el.compareView && el.compareView.contains(range.commonAncestorContainer);
   if (!inTable && !inCompare) return null;
 
-  const container = inCompare ? el.compareView : el.codeTable;
-  const rowSelector = inCompare ? '.cmp-row' : '.code-row';
-  const rows = container.querySelectorAll(rowSelector);
-  const lineNums = [];
-  for (const row of rows) {
-    if (typeof sel.containsNode === 'function' && sel.containsNode(row, true)) {
-      const ln = inCompare
-        ? Number(row.dataset.origLine || row.dataset.cmpLine || 0)
-        : Number(row.dataset.line || 0);
-      if (ln > 0) lineNums.push(ln);
+  const startEl =
+    range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+  const endEl =
+    range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement;
+
+  const containsRow = (row) => typeof sel.containsNode === 'function' && sel.containsNode(row, true);
+
+  // 1. Обычный просмотр (#codeTable)
+  if (inTable) {
+    const rows = Array.from(el.codeTable.querySelectorAll('.code-row')).filter(containsRow);
+    const lineNums = rows.map((r) => Number(r.dataset.line || 0)).filter((n) => n > 0);
+    const wrapper = extractNodeCodeText(range.cloneContents());
+    const clonedRows = wrapper.querySelectorAll('tr');
+    const rawText =
+      clonedRows.length > 0
+        ? Array.from(clonedRows, (cr) => (cr.textContent || '').replace(/\r\n/g, '\n')).join('\n')
+        : wrapper.textContent || '';
+    const cleanText = trimSelectedCodeBlock(rawText);
+    if (!cleanText) return null;
+    return {
+      text: cleanText,
+      startLine: lineNums.length > 0 ? Math.min(...lineNums) : null,
+      endLine: lineNums.length > 0 ? Math.max(...lineNums) : null,
+      source: 'current',
+      isDiff: false,
+    };
+  }
+
+  // 2. Сравнить -> Было (orig)
+  if (state.compareMode === 'orig') {
+    const rows = Array.from(el.compareView.querySelectorAll('.orig-row')).filter(containsRow);
+    const lineNums = rows.map((r) => Number(r.dataset.origLine || 0)).filter((n) => n > 0);
+    const wrapper = extractNodeCodeText(range.cloneContents());
+    const clonedRows = wrapper.querySelectorAll('.cmp-row');
+    const rawText =
+      clonedRows.length > 0
+        ? Array.from(clonedRows, (cr) => (cr.textContent || '').replace(/\r\n/g, '\n')).join('\n')
+        : wrapper.textContent || '';
+    const cleanText = trimSelectedCodeBlock(rawText);
+    if (!cleanText) return null;
+    return {
+      text: cleanText,
+      startLine: lineNums.length > 0 ? Math.min(...lineNums) : null,
+      endLine: lineNums.length > 0 ? Math.max(...lineNums) : null,
+      source: 'orig',
+      isDiff: false,
+    };
+  }
+
+  // 3. Сравнить -> Рядом без переноса (compare-side-split: .cmp-pane-left и .cmp-pane-right)
+  const paneLeft = el.compareView.querySelector('.cmp-pane-left');
+  const paneRight = el.compareView.querySelector('.cmp-pane-right');
+  if (paneLeft && paneRight) {
+    const inLeft =
+      paneLeft.contains(range.commonAncestorContainer) ||
+      (Boolean(startEl && paneLeft.contains(startEl)) && Boolean(endEl && paneLeft.contains(endEl)));
+    const targetPane = inLeft ? paneLeft : paneRight;
+    const isOrig = inLeft;
+    const rows = Array.from(targetPane.querySelectorAll('.cmp-row')).filter(containsRow);
+    const lineNums = rows
+      .map((r) => Number(isOrig ? r.dataset.origLine || 0 : r.dataset.cmpLine || 0))
+      .filter((n) => n > 0);
+
+    let cleanText = '';
+    if (rows.length <= 1 && targetPane.contains(range.commonAncestorContainer)) {
+      const wrapper = extractNodeCodeText(range.cloneContents());
+      cleanText = trimSelectedCodeBlock(wrapper.textContent || '');
+    } else {
+      const outLines = [];
+      for (const r of rows) {
+        const codeCell = r.querySelector('.cmp-code');
+        if (!codeCell || codeCell.classList.contains('cmp-empty')) continue;
+        outLines.push(getCleanCellText(codeCell));
+      }
+      cleanText = trimSelectedCodeBlock(outLines.join('\n'));
     }
+    if (!cleanText) return null;
+    return {
+      text: cleanText,
+      startLine: lineNums.length > 0 ? Math.min(...lineNums) : null,
+      endLine: lineNums.length > 0 ? Math.max(...lineNums) : null,
+      source: isOrig ? 'orig' : 'current',
+      isDiff: false,
+    };
   }
 
-  const fragment = range.cloneContents();
-  const wrapper = document.createElement('div');
-  wrapper.appendChild(fragment);
-  for (const junk of wrapper.querySelectorAll(
-    '.fold-ellipsis, .fold-diff-badge, .fold-btn, .line-num, .line-fold, .cmp-num, .cmp-sign, .cmp-head, .cmp-ctx-expander'
-  )) {
-    junk.remove();
-  }
+  // 4. Сравнить -> Рядом с переносом (cmp-row-side: колонки data-cmp-side="left" и "right")
+  if (state.compareMode === 'side') {
+    const rows = Array.from(el.compareView.querySelectorAll('.cmp-row-side')).filter(containsRow);
+    const startLeft = Boolean(startEl && startEl.closest('[data-cmp-side="left"]'));
+    const endLeft = Boolean(endEl && endEl.closest('[data-cmp-side="left"]'));
+    const startRight = Boolean(startEl && startEl.closest('[data-cmp-side="right"]'));
+    const endRight = Boolean(endEl && endEl.closest('[data-cmp-side="right"]'));
+    const onlyLeft = startLeft && endLeft && !startRight && !endRight;
+    const colAttr = onlyLeft ? 'left' : 'right';
 
-  const clonedRows = wrapper.querySelectorAll('tr, .cmp-row');
-  let cleanText = '';
-  if (clonedRows.length > 0) {
-    const outLines = [];
-    for (const cr of clonedRows) {
-      outLines.push((cr.textContent || '').replace(/\r\n/g, '\n'));
+    const lineNums = rows
+      .map((r) => Number(onlyLeft ? r.dataset.origLine || 0 : r.dataset.cmpLine || 0))
+      .filter((n) => n > 0);
+
+    let cleanText = '';
+    if (rows.length === 1 && range.commonAncestorContainer.nodeType !== 9) {
+      const commonEl =
+        range.commonAncestorContainer.nodeType === 1
+          ? range.commonAncestorContainer
+          : range.commonAncestorContainer.parentElement;
+      const singleCell = commonEl ? commonEl.closest('.cmp-code') : null;
+      if (singleCell) {
+        const wrapper = extractNodeCodeText(range.cloneContents());
+        cleanText = trimSelectedCodeBlock(wrapper.textContent || '');
+      }
     }
-    cleanText = outLines.join('\n').trim();
-  } else {
-    cleanText = (wrapper.textContent || '').trim();
+    if (!cleanText) {
+      const outLines = [];
+      for (const r of rows) {
+        const cell = r.querySelector(`.cmp-code[data-cmp-side="${colAttr}"]`);
+        if (!cell || cell.classList.contains('cmp-empty')) continue;
+        outLines.push(getCleanCellText(cell));
+      }
+      cleanText = trimSelectedCodeBlock(outLines.join('\n'));
+    }
+    if (!cleanText) return null;
+    return {
+      text: cleanText,
+      startLine: lineNums.length > 0 ? Math.min(...lineNums) : null,
+      endLine: lineNums.length > 0 ? Math.max(...lineNums) : null,
+      source: onlyLeft ? 'orig' : 'current',
+      isDiff: false,
+    };
   }
 
-  if (!cleanText) return null;
-  const startLine = lineNums.length > 0 ? Math.min(...lineNums) : null;
-  const endLine = lineNums.length > 0 ? Math.max(...lineNums) : null;
-  return { text: cleanText, startLine, endLine };
+  // 5. Сравнить -> Встроенно (inline)
+  const inlineRows = Array.from(el.compareView.querySelectorAll('.cmp-row-inline')).filter(containsRow);
+  if (inlineRows.length === 0) return null;
+
+  if (inlineRows.length === 1) {
+    const onlyRow = inlineRows[0];
+    const isDel = onlyRow.classList.contains('cmp-del');
+    const wrapper = extractNodeCodeText(range.cloneContents());
+    const cleanText = trimSelectedCodeBlock(wrapper.textContent || '');
+    if (!cleanText) return null;
+    const ln = Number(isDel ? onlyRow.dataset.origLine || 0 : onlyRow.dataset.cmpLine || 0) || null;
+    return {
+      text: cleanText,
+      startLine: ln,
+      endLine: ln,
+      source: isDel ? 'orig' : 'current',
+      isDiff: false,
+    };
+  }
+
+  const rowsInfo = [];
+  for (const r of inlineRows) {
+    const kind = r.classList.contains('cmp-del')
+      ? 'del'
+      : r.classList.contains('cmp-ins')
+        ? 'ins'
+        : 'eq';
+    const codeCell = r.querySelector('.cmp-code');
+    rowsInfo.push({
+      kind,
+      text: getCleanCellText(codeCell),
+      origLine: Number(r.dataset.origLine || 0),
+      cmpLine: Number(r.dataset.cmpLine || 0),
+    });
+  }
+  const formatted = formatInlineSelectedRows(rowsInfo);
+  if (!formatted.text) return null;
+
+  const lineNums = rowsInfo
+    .filter((r) => (formatted.source === 'orig' ? r.kind === 'del' : r.kind !== 'del' || formatted.isDiff))
+    .map((r) => (formatted.source === 'orig' ? r.origLine : r.cmpLine || r.origLine))
+    .filter((n) => n > 0);
+
+  return {
+    text: formatted.text,
+    startLine: lineNums.length > 0 ? Math.min(...lineNums) : null,
+    endLine: lineNums.length > 0 ? Math.max(...lineNums) : null,
+    source: formatted.source,
+    isDiff: formatted.isDiff,
+  };
 }
 
 export function clearSearchHighlights() {

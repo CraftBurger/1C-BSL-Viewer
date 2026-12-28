@@ -69,7 +69,7 @@ describe('diff, нормализация переводов строк, вали
     assert.equal(untrackedSet.has('src/dataprocessors/см_новый/objectmodule.bsl'), true);
   });
 
-  it('валидирует настройки sanitizePrefs и допустимые текстовые расширения', () => {
+  it('валидирует настройки sanitizePrefs (sidebarWidth >= 160) и допустимые текстовые расширения', () => {
     const p = sanitizePrefs({
       theme: 'auto',
       fontSize: 99,
@@ -79,14 +79,43 @@ describe('diff, нормализация переводов строк, вали
     });
     assert.equal(p.theme, 'auto');
     assert.equal(p.fontSize, 22);
-    assert.equal(p.sidebarWidth, 180);
+    assert.equal(p.sidebarWidth, 160);
     assert.equal(p.fontFamily, 'consolas');
     assert.equal(p.bslOnly, false);
+
+    const pExact = sanitizePrefs({ sidebarWidth: 160 });
+    assert.equal(pExact.sidebarWidth, 160);
 
     assert.equal(isAllowedTextFile('C:/work/Module.bsl'), true);
     assert.equal(isAllowedTextFile('C:/work/note.bsl.txt'), true);
     assert.equal(isAllowedTextFile('C:/work/config.json'), true);
     assert.equal(isAllowedTextFile('C:/work/image.png'), false);
     assert.equal(isAllowedTextFile('C:/work/README'), false);
+  });
+
+  it('не читает файл с диска в getFileChangeStatus, если нет ни эталона, ни снимка сессии', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bsl-lazy-'));
+    const origReadFile = fs.promises.readFile;
+    let readsOfTarget = 0;
+    try {
+      const store = createPrefsStore(path.join(tmpDir, '.data'));
+      const fileService = createFileService({ store });
+      const target = path.join(tmpDir, 'PlainModule.bsl');
+      fs.writeFileSync(target, 'Процедура А() КонецПроцедуры\n', 'utf8');
+
+      fs.promises.readFile = async function patchedReadFile(p, ...rest) {
+        if (typeof p === 'string' && path.resolve(p).toLowerCase() === path.resolve(target).toLowerCase()) {
+          readsOfTarget++;
+        }
+        return origReadFile.call(this, p, ...rest);
+      };
+
+      const st = await fileService.getFileChangeStatus(target, { diffBaseDir: 'none' });
+      assert.equal(st, 'none');
+      assert.equal(readsOfTarget, 0);
+    } finally {
+      fs.promises.readFile = origReadFile;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
