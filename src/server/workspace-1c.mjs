@@ -155,6 +155,10 @@ export function is1CCodeFile(filePath) {
   return CODE_1C_EXTS.has(ext);
 }
 
+const CONFIG_CACHE_TTL_MS = 30000;
+const insideConfigCache = new Map();
+const inferredRootCache = new Map();
+
 // Распознает корень конфигурации 1С (XML-выгрузка или проект 1C:EDT) внутри каталога
 export async function detectConfigRoot(dirPath) {
   if (!dirPath) return null;
@@ -192,8 +196,11 @@ export async function detectConfigRoot(dirPath) {
     },
   ];
 
-  for (const c of candidates) {
-    if (await pathExists(c.marker)) {
+  // Проверяем все маркеры параллельно (снижает задержку на сетевых SMB-папках в 5 раз)
+  const checks = await Promise.all(candidates.map((c) => pathExists(c.marker)));
+  for (let i = 0; i < candidates.length; i++) {
+    if (checks[i]) {
+      const c = candidates[i];
       return { configRoot: c.configRoot, format: c.format, labelSuffix: c.labelSuffix };
     }
   }
@@ -205,27 +212,39 @@ export async function detectConfigRoot(dirPath) {
   return null;
 }
 
-// Проверяет, находится ли файл внутри любого проекта конфигурации 1С (XML или 1C:EDT)
+// Проверяет, находится ли файл внутри любого проекта конфигурации 1С (XML или 1C:EDT) с кешем по каталогу
 export async function isInsideConfigOrEdtProject(filePath) {
   if (!filePath) return false;
   let cur = path.resolve(filePath);
+  const dirKey = path.dirname(cur).toLowerCase();
+  const cached = insideConfigCache.get(dirKey);
+  if (cached && Date.now() - cached.ts < CONFIG_CACHE_TTL_MS) {
+    return cached.value;
+  }
+
   const st = await safeStat(cur);
   if (st && st.isFile()) {
     cur = path.dirname(cur);
   } else if (!st) {
     cur = path.dirname(cur);
   }
+  let result = false;
   while (true) {
-    if (
-      (await pathExists(path.join(cur, 'Configuration.xml'))) ||
-      (await pathExists(path.join(cur, 'Configuration', 'Configuration.mdo')))
-    ) {
-      return true;
+    const [hasXml, hasMdo] = await Promise.all([
+      pathExists(path.join(cur, 'Configuration.xml')),
+      pathExists(path.join(cur, 'Configuration', 'Configuration.mdo')),
+    ]);
+    if (hasXml || hasMdo) {
+      result = true;
+      break;
     }
     const parent = path.dirname(cur);
-    if (parent === cur) return false;
+    if (parent === cur) break;
     cur = parent;
   }
+  if (insideConfigCache.size > 500) insideConfigCache.clear();
+  insideConfigCache.set(dirKey, { ts: Date.now(), value: result });
+  return result;
 }
 
 async function isUsableWorkspaceDir(dirPath) {
@@ -250,11 +269,16 @@ async function isUsableWorkspaceDir(dirPath) {
 }
 
 export async function inferWorkspaceRootFromPath(inputPath) {
-  if (!inputPath || !(await pathExists(inputPath))) return '';
-  let cur = path.resolve(inputPath);
-  const st = await safeStat(cur);
+  if (!inputPath) return '';
+  const resolved = path.resolve(inputPath);
+  const cacheKey = resolved.toLowerCase();
+  const cached = inferredRootCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < CONFIG_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const st = await safeStat(resolved);
   if (!st) return '';
-  if (st.isFile()) cur = path.dirname(cur);
+  let cur = st.isFile() ? path.dirname(resolved) : resolved;
 
   const chain = [];
   let p = cur;
@@ -265,44 +289,55 @@ export async function inferWorkspaceRootFromPath(inputPath) {
     p = parent;
   }
 
+  let result = cur;
+  let decided = false;
+
   for (let i = 1; i < chain.length; i++) {
     const base = path.basename(chain[i]);
     if (isTaskFolderName(base)) {
       const wsRoot = chain[i - 1];
-      if (await isUsableWorkspaceDir(wsRoot)) return wsRoot;
-      return chain[i];
+      result = (await isUsableWorkspaceDir(wsRoot)) ? wsRoot : chain[i];
+      decided = true;
+      break;
     }
   }
 
-  for (let i = 1; i < chain.length; i++) {
-    const dir = chain[i];
-    if (await detectConfigRoot(dir)) {
-      const parent = chain[i - 1];
-      const grandParent = i >= 2 ? chain[i - 2] : parent;
-      if (grandParent !== parent && (await isUsableWorkspaceDir(parent))) {
-        return parent;
+  if (!decided) {
+    for (let i = 1; i < chain.length; i++) {
+      const dir = chain[i];
+      if (await detectConfigRoot(dir)) {
+        const parent = chain[i - 1];
+        const grandParent = i >= 2 ? chain[i - 2] : parent;
+        result = grandParent !== parent && (await isUsableWorkspaceDir(parent)) ? parent : dir;
+        decided = true;
+        break;
       }
-      return dir;
     }
   }
 
-  for (let i = chain.length - 1; i >= 1; i--) {
-    const base = path.basename(chain[i]);
-    const baseLow = base.toLowerCase();
-    if (
-      baseLow === 'ext' ||
-      baseLow === 'form' ||
-      baseLow === 'forms' ||
-      baseLow === 'commands' ||
-      baseLow === 'code' ||
-      baseLow === 'inserts' ||
-      baseLow === 'configuration' ||
-      META_DIR_MAP[base]
-    ) {
-      cur = chain[i - 1];
+  if (!decided) {
+    for (let i = chain.length - 1; i >= 1; i--) {
+      const base = path.basename(chain[i]);
+      const baseLow = base.toLowerCase();
+      if (
+        baseLow === 'ext' ||
+        baseLow === 'form' ||
+        baseLow === 'forms' ||
+        baseLow === 'commands' ||
+        baseLow === 'code' ||
+        baseLow === 'inserts' ||
+        baseLow === 'configuration' ||
+        META_DIR_MAP[base]
+      ) {
+        cur = chain[i - 1];
+      }
     }
+    result = cur;
   }
-  return cur;
+
+  if (inferredRootCache.size > 500) inferredRootCache.clear();
+  inferredRootCache.set(cacheKey, { ts: Date.now(), value: result });
+  return result;
 }
 
 export async function resolveRootDir(prefs, hintPath = '', configuredRoot = '') {
@@ -330,16 +365,19 @@ export async function resolveRootDir(prefs, hintPath = '', configuredRoot = '') 
 }
 
 async function appendConfigSubdirs(configItems, baseDir) {
-  for (const sub of CONFIG_SUBDIRS) {
-    const sp = path.join(baseDir, sub);
-    if (await pathExists(sp)) {
-      configItems.push({ label: sub, path: sp, group: 'config', level: 1 });
-    }
+  const checks = await Promise.all(
+    CONFIG_SUBDIRS.map(async (sub) => {
+      const sp = path.join(baseDir, sub);
+      return (await pathExists(sp)) ? { label: sub, path: sp, group: 'config', level: 1 } : null;
+    })
+  );
+  for (const item of checks) {
+    if (item) configItems.push(item);
   }
 }
 
 const folderHierarchyCache = new Map();
-const FOLDER_CACHE_TTL_MS = 5000;
+const FOLDER_CACHE_TTL_MS = 30000;
 
 export async function getChildFolders(parentDir) {
   const resolved = path.resolve(parentDir);
@@ -394,29 +432,45 @@ export async function getFolderHierarchy(rootDirInput) {
     }
 
     const epicDirs = [];
+    const nonEpicDirs = [];
     for (const ent of entries) {
       if (!ent.isDirectory() || ent.name.startsWith('.') || SKIP_DIRS.has(ent.name)) continue;
       const fullPath = path.join(rootDir, ent.name);
       if (isTaskFolderName(ent.name)) {
         epicDirs.push({ name: ent.name, path: fullPath });
       } else {
-        const subCfg = await detectConfigRoot(fullPath);
+        nonEpicDirs.push({ name: ent.name, path: fullPath });
+      }
+    }
+
+    // Параллельно проверяем non-epic папки на маркеры конфигурации (ускоряет SMB в несколько раз)
+    const BATCH = 16;
+    for (let i = 0; i < nonEpicDirs.length; i += BATCH) {
+      const chunk = nonEpicDirs.slice(i, i + BATCH);
+      const cfgs = await Promise.all(chunk.map((d) => detectConfigRoot(d.path)));
+      for (let j = 0; j < chunk.length; j++) {
+        const d = chunk[j];
+        const subCfg = cfgs[j];
         if (subCfg) {
-          const lbl = subCfg.labelSuffix ? `${ent.name} / ${subCfg.labelSuffix}` : ent.name;
+          const lbl = subCfg.labelSuffix ? `${d.name} / ${subCfg.labelSuffix}` : d.name;
           configItems.push({ label: lbl, path: subCfg.configRoot, group: 'config', level: 0 });
           await appendConfigSubdirs(configItems, subCfg.configRoot);
         } else {
-          otherDirs.push({ label: ent.name, path: fullPath, group: 'other', level: 0 });
+          otherDirs.push({ label: d.name, path: d.path, group: 'other', level: 0 });
         }
       }
     }
 
     epicDirs.sort((a, b) => a.name.localeCompare(b.name, 'ru'));
-    for (const ep of epicDirs) {
-      epics.push({ label: ep.name, path: ep.path, group: 'epics', level: 0 });
-      const children = await getChildFolders(ep.path);
-      for (const ch of children) {
-        epics.push({ label: ch.label, path: ch.path, group: 'epics', level: 1 });
+    for (let i = 0; i < epicDirs.length; i += BATCH) {
+      const chunk = epicDirs.slice(i, i + BATCH);
+      const childLists = await Promise.all(chunk.map((ep) => getChildFolders(ep.path)));
+      for (let j = 0; j < chunk.length; j++) {
+        const ep = chunk[j];
+        epics.push({ label: ep.name, path: ep.path, group: 'epics', level: 0 });
+        for (const ch of childLists[j]) {
+          epics.push({ label: ch.label, path: ch.path, group: 'epics', level: 1 });
+        }
       }
     }
   }

@@ -138,6 +138,7 @@ export function renderSideList() {
       const isActive = Boolean(state.file && state.file.filePath.toLowerCase() === f.path.toLowerCase());
       const div = document.createElement('div');
       div.className = 'list-item' + badge.cls + (isActive ? ' active' : '');
+      div.dataset.itemPath = f.path.toLowerCase();
       div.title = f.path;
       const mainTitle = f.moduleTitle || f.name;
       const subTitle = f.objectTitle || f.relPath;
@@ -229,6 +230,7 @@ export function renderSideList() {
       const isActive = Boolean(state.file && state.file.filePath.toLowerCase() === ent.path.toLowerCase());
       const div = document.createElement('div');
       div.className = 'list-item' + badge.cls + (isActive ? ' active' : '');
+      if (ent.type === 'file') div.dataset.itemPath = ent.path.toLowerCase();
       div.title = ent.path;
       const iconCls = ent.type === 'dir' ? 'icon-dir' : 'icon-bsl';
       const iconTxt = ent.type === 'dir' ? '[]' : '1С';
@@ -249,5 +251,30 @@ export function renderSideList() {
       more.addEventListener('click', () => actions.loadAllDirEntries());
       el.sideList.appendChild(more);
     }
+  }
+}
+
+// Точечно обновляет активный элемент и его бейдж в списке Модули/Папка без перерисовки всего DOM
+export function syncSidebarActiveFile(activeFilePath) {
+  if (!el.sideList) return;
+  const activeLow = String(activeFilePath || '').toLowerCase();
+  const prevActive = el.sideList.querySelectorAll('.list-item.active');
+  for (const node of prevActive) {
+    if (node.dataset.itemPath !== activeLow) {
+      node.classList.remove('active');
+    }
+  }
+  if (!activeLow) return;
+  const items = el.sideList.querySelectorAll('.list-item[data-item-path]');
+  for (const node of items) {
+    if (node.dataset.itemPath !== activeLow) continue;
+    node.classList.add('active');
+    node.classList.remove('is-changed', 'is-new');
+    const oldBadge = node.querySelector('.changed-badge, .new-badge');
+    if (oldBadge) oldBadge.remove();
+    const badge = renderStatusBadgeHtml(activeLow);
+    if (badge.cls) node.classList.add(badge.cls.trim());
+    if (badge.html) node.insertAdjacentHTML('beforeend', badge.html);
+    break;
   }
 }

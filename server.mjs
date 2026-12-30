@@ -56,7 +56,7 @@ export function createBslViewerServer(configInput = null) {
   const store = createPrefsStore(config.dataDir);
   const files = createFileService({ store, configuredRoot: config.root });
 
-  const mcp = new McpServer({ name: 'bsl-viewer', version: '1.3.0' });
+  const mcp = new McpServer({ name: 'bsl-viewer', version: '1.3.1' });
 
   mcp.registerResource(
     '1C BSL Viewer',
@@ -362,7 +362,8 @@ export function createBslViewerServer(configInput = null) {
         await store.loadPrefs(),
         typeof args.baseId === 'string' ? args.baseId : ''
       );
-      await store.savePrefs({ lastFile: fileData.filePath });
+      // Сохраняем lastFile в фоне, чтобы не задерживать отклик клика по модулю
+      store.savePrefs({ lastFile: fileData.filePath }).catch(() => {});
       return {
         content: [{ type: 'text', text: `Прочитан файл ${fileData.fileName}` }],
         structuredContent: fileData,

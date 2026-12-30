@@ -12,6 +12,8 @@ const fsp = fs.promises;
 const execFileAsync = promisify(execFile);
 
 const MAX_GIT_CACHE_ENTRIES = 500;
+const REALPATH_CACHE_TTL_MS = 30000;
+const realpathCache = new Map();
 const gitRootCache = new Map();
 const gitDiffCache = new Map();
 const gitUntrackedCache = new Map();
@@ -26,22 +28,35 @@ function setBoundedMap(map, key, value, maxSize = MAX_GIT_CACHE_ENTRIES) {
   map.set(key, value);
 }
 
-// Канонизирует путь с учетом реального регистра файловой системы (критично для Git на Windows)
+// Канонизирует путь с учетом реального регистра файловой системы (с кешированием на 30 сек)
 export async function canonicalizePath(inputPath) {
   const resolved = path.resolve(inputPath);
-  try {
-    return typeof fsp.realpath === 'function'
-      ? await fsp.realpath(resolved)
-      : resolved;
-  } catch {
-    return resolved;
+  const key = resolved.toLowerCase();
+  const cached = realpathCache.get(key);
+  if (cached && Date.now() - cached.ts < REALPATH_CACHE_TTL_MS) {
+    return cached.value;
   }
+  let value = resolved;
+  try {
+    if (typeof fsp.realpath === 'function') {
+      value = await fsp.realpath(resolved);
+    }
+  } catch {
+    value = resolved;
+  }
+  setBoundedMap(realpathCache, key, { ts: Date.now(), value }, 1000);
+  return value;
 }
 
 export async function findGitRoot(filePath) {
+  const rawDir = path.dirname(path.resolve(filePath));
+  const rawLow = rawDir.toLowerCase();
+  if (gitRootCache.has(rawLow)) {
+    return gitRootCache.get(rawLow);
+  }
   const canon = await canonicalizePath(filePath);
   let cur = path.dirname(canon);
-  const visited = [];
+  const visited = [rawLow];
   while (true) {
     const low = cur.toLowerCase();
     if (gitRootCache.has(low)) {

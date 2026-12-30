@@ -117,8 +117,9 @@ export function createFileService({ store, configuredRoot = '' }) {
       }
     }
 
-    // 4. Автопоиск выгрузки конфигурации 1С / EDT в рабочем пространстве (в режиме auto)
-    if (prefBaseDir === 'auto' || !prefBaseDir) {
+    // 4. Автопоиск выгрузки конфигурации 1С / EDT в рабочем пространстве (в режиме auto).
+    // Если для задачи уже переданы явные эталоны (basePath / baseDirs), не тратим время на сканирование рабочего корня (критично для SMB).
+    if ((prefBaseDir === 'auto' || !prefBaseDir) && candidateDirs.length === 0 && bases.length === 0) {
       if (!(await isInsideConfigOrEdtProject(resolvedPath))) {
         const rootDir = await resolveRootDir(prefs, resolvedPath, configuredRoot);
         const folders = await getFolderHierarchy(rootDir);
@@ -179,11 +180,13 @@ export function createFileService({ store, configuredRoot = '' }) {
 
   async function getFileDiff(resolvedPath, content, prefs, preferredBaseId = '') {
     const key = resolvedPath.toLowerCase();
-    const [baseInfo, gitDiff] = await Promise.all([
+    const gitRoot = await findGitRoot(resolvedPath);
+    const [baseInfo, gitDiff, gitUntracked] = await Promise.all([
       resolveBaseFile(resolvedPath, prefs),
-      computeGitDiff(resolvedPath),
+      gitRoot ? computeGitDiff(resolvedPath) : Promise.resolve(null),
+      gitRoot ? isGitUntracked(resolvedPath) : Promise.resolve(false),
     ]);
-    const gitNew = !gitDiff && (await isGitUntracked(resolvedPath));
+    const gitNew = !gitDiff && Boolean(gitUntracked);
     const isNewFile = gitNew || (baseInfo.hadBaseDirs && baseInfo.bases.length === 0);
 
     let prevSession = store.getSessionSnapshot(key);

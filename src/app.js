@@ -62,7 +62,7 @@ import {
   state,
 } from './state.js';
 
-const app = new App({ name: '1C BSL Viewer', version: '1.3.0' }, {});
+const app = new App({ name: '1C BSL Viewer', version: '1.3.1' }, {});
 
 async function persistPrefs(patch) {
   state.prefs = { ...state.prefs, ...patch };
@@ -332,6 +332,7 @@ async function applyPayload(payload) {
   recordFileStatuses(payload.dirListing?.entries);
   sortQuickFiles();
   renderModeBadge();
+  renderSideList();
   if (state.quickFiles.length > 0 && state.quickFiles.length <= 200) {
     refreshFileStatuses(state.quickFiles.map((f) => f.path));
   }

@@ -11,7 +11,7 @@ import {
   updateActiveOutlineForLine,
   updateFoldButtonsTitle,
 } from './fold-search.js';
-import { renderSideList } from './sidebar.js';
+import { renderSideList, syncSidebarActiveFile } from './sidebar.js';
 import {
   escapeText,
   formatRangeDiffText,
@@ -311,8 +311,14 @@ export function renderCode() {
   updateFoldButtonsTitle();
   updateStatusRight();
 
-  if (state.activeTab === 'outline' || state.activeTab === 'quick' || state.activeTab === 'dir') {
+  if (state.activeTab === 'outline') {
     renderSideList();
+  } else if (state.activeTab === 'quick' || state.activeTab === 'dir') {
+    if (!el.sideList || el.sideList.children.length === 0) {
+      renderSideList();
+    } else {
+      syncSidebarActiveFile(f.filePath);
+    }
   }
 
   if (state.searchQuery) {
